@@ -3,7 +3,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import uuid
 from datetime import datetime
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -127,8 +126,6 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
             skipped_by_date += 1
             continue
 
-        # Вытаскиваем числовые колонки: PS (5-7 цифр), Номер документа (4-6 цифр), Сч/Н (4-6 цифр), Кол-во
-        # Стандартный порядок Elekon: Клиент [0], PS [1], Номер документа [2], Сч/Н [3], Кол-во [4], Дата [5]
         client = parts[0]
         ps = ""
         doc_num = ""
@@ -173,8 +170,8 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
 def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_path: str, make_backup: bool = True):
     """
     Копирует Посылку во временную локальную папку (не блокируя сетевой файл),
-    находит незакрытые строки по (PS, Сч/Н), проставляет 'р/н ... от ДД.ММ.ГГг'
-    в колонку L (12) и закрашивает всю строку (A–L) в оранжевый #FFC000.
+    находит незакрытые строки СТРОГО в блоке 'филиал' (не трогая 'Печатные платы'),
+    проставляет 'р/н ... от ДД.ММ.ГГг' в колонку L (12) и закрашивает строку (A–L) в оранжевый #FFC000.
     """
     real_pos = resolve_shortcut(posylka_path)
     if not real_pos or not os.path.exists(real_pos):
@@ -195,7 +192,35 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
         wb = openpyxl.load_workbook(local_pos)
         ws = wb['Посылка'] if 'Посылка' in wb.sheetnames else wb.active
 
-        # Индексируем записи из Elekon по ключу (PS, Сч/Н)
+        # 1. Собираем номера строк, относящихся ИСКЛЮЧИТЕЛЬНО к блокам 'филиал'
+        # Блок 'Печатные платы' (между 'ОТПРАВКА' и 'филиал') полностью пропускается
+        filial_rows = []
+        in_filial = False
+        for r in range(2, ws.max_row + 1):
+            c1_str = str(ws.cell(row=r, column=1).value or "").strip().lower()
+            c4_str = str(ws.cell(row=r, column=4).value or "").upper()
+            c5_str = str(ws.cell(row=r, column=5).value or "").upper()
+
+            if "ОТПРАВКА" in c4_str or "ОТПРАВКА" in c5_str:
+                in_filial = False
+                continue
+
+            if c1_str == "филиал" or "филиал" in c1_str:
+                in_filial = True
+                continue
+
+            if not in_filial:
+                continue
+
+            # Дополнительная защита: строки с заполненным 'Счет пп' (col C) или 'ОТК' (col H) не трогаем
+            c3_val = str(ws.cell(row=r, column=3).value or "").strip()
+            c8_val = str(ws.cell(row=r, column=8).value or "").strip().upper()
+            if c3_val or "ОТК" in c8_val:
+                continue
+
+            filial_rows.append(r)
+
+        # 2. Индексируем записи из Elekon по ключу (PS, Сч/Н)
         lookup = {}
         for rec in records:
             key = (rec["ps"], rec["schn"])
@@ -205,8 +230,8 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
         updated_rows = 0
         already_had_rn = 0
 
-        # Идём снизу вверх, чтобы в первую очередь закрывать актуальные отгрузки
-        for r in range(ws.max_row, 1, -1):
+        # 3. Идём снизу вверх только по строкам филиала
+        for r in reversed(filial_rows):
             c_ps = _clean_digits(ws.cell(row=r, column=2).value)
             if not c_ps:
                 continue
