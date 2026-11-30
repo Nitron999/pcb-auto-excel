@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 import flet as ft
 import pandas as pd
 
@@ -11,6 +11,13 @@ from core.storage import load_settings, save_settings, load_history, add_history
 from core.validator import get_file_info
 from core.reconciler import run_reconciliation, resolve_shortcut, copy_to_local_temp, cleanup_temp_dir
 from core.excel_exporter import export_to_excel
+from core.filial_shipment import (
+    launch_elekon_rdp,
+    read_windows_clipboard,
+    copy_to_windows_clipboard,
+    parse_elekon_table,
+    apply_filial_shipment_to_posylka,
+)
 
 
 def main(page: ft.Page):
@@ -25,13 +32,16 @@ def main(page: ft.Page):
     page.padding = 0
     page.bgcolor = "#0F172A" if page.theme_mode == ft.ThemeMode.DARK else "#F8FAFC"
 
+    default_rdp = os.path.join(os.path.expanduser("~"), "Desktop", "Elekon.rdp")
     state = {
         "posylka_path": settings.get("last_posylka", "") if settings.get("auto_load_files", True) else "",
         "pp_path": settings.get("last_pp", "") if settings.get("auto_load_files", True) else "",
         "filial_path": settings.get("last_filial", "") if settings.get("auto_load_files", True) else "",
+        "rdp_path": settings.get("elekon_rdp_path", default_rdp),
         "result_df": None,
         "last_stats": None,
-        "is_processing": False
+        "is_processing": False,
+        "shipment_records": [],
     }
 
     def on_window_close(e):
@@ -71,6 +81,15 @@ def main(page: ft.Page):
         if files:
             update_file_path("filial_path", files[0].path)
 
+    async def pick_rdp_click(e):
+        files = await picker_rdp.pick_files(allowed_extensions=["rdp", "lnk"])
+        if files:
+            state["rdp_path"] = files[0].path
+            settings["elekon_rdp_path"] = files[0].path
+            save_settings(settings)
+            txt_rdp_path.value = files[0].path
+            page.update()
+
     async def pick_save_dir_click(e):
         directory = await picker_save_dir.get_directory_path()
         if directory:
@@ -106,9 +125,14 @@ def main(page: ft.Page):
     picker_posylka = ft.FilePicker()
     picker_pp = ft.FilePicker()
     picker_filial = ft.FilePicker()
+    picker_rdp = ft.FilePicker()
     picker_save_dir = ft.FilePicker()
     picker_save_file = ft.FilePicker()
-    page.services.extend([picker_posylka, picker_pp, picker_filial, picker_save_dir, picker_save_file])
+    picker_save_shipment = ft.FilePicker()
+    page.services.extend([
+        picker_posylka, picker_pp, picker_filial, picker_rdp,
+        picker_save_dir, picker_save_file, picker_save_shipment
+    ])
 
     def update_file_path(key: str, new_path: str):
         clean = new_path.strip(' "') if new_path else ""
@@ -259,7 +283,6 @@ def main(page: ft.Page):
             notify("Один или несколько файлов не найдены. Проверьте пути к сетевым папкам.", "error")
             return
 
-        # Очищаем старую временную папку перед новым запуском
         if state.get("last_stats") and state["last_stats"].get("temp_dir"):
             cleanup_temp_dir(state["last_stats"]["temp_dir"])
 
@@ -371,6 +394,352 @@ def main(page: ft.Page):
                 ]
             )
         )
+
+    # ==========================================================================
+    # НОВЫЙ РАЗДЕЛ: ОТГРУЗКА КЛИЕНТУ С ФИЛИАЛА (ELEKON -> ПОСЫЛКА р/н + #FFC000)
+    # ==========================================================================
+    txt_rdp_path = ft.TextField(
+        label="Путь к Elekon.rdp",
+        value=state["rdp_path"],
+        expand=True,
+        text_size=13,
+        border_color="#334155",
+        on_blur=lambda e: (
+            state.__setitem__("rdp_path", e.control.value.strip(' "')),
+            settings.__setitem__("elekon_rdp_path", e.control.value.strip(' "')),
+            save_settings(settings)
+        )
+    )
+
+    txt_ship_date = ft.TextField(
+        label="Дата отгрузки (ДД.ММ.ГГГГ)",
+        value=datetime.now().strftime("%d.%m.%Y"),
+        width=210,
+        text_size=14,
+        border_color="#334155"
+    )
+    sw_filter_by_date = ft.Switch(label="Брать только строки за выбранную дату", value=True)
+
+    txt_elekon_paste = ft.TextField(
+        label="Вставьте сюда скопированные строки из Elekon (Склады → Отгрузка клиенту из филиала → Ctrl+C)",
+        multiline=True,
+        min_lines=6,
+        max_lines=10,
+        text_size=12,
+        border_color="#334155",
+        expand=True
+    )
+
+    ship_status_text = ft.Text("Ожидает вставки данных из Elekon...", size=13, color=ft.Colors.WHITE_70)
+    ship_preview_container = ft.Column(spacing=6)
+    ship_result_box = ft.Container(visible=False)
+
+    def on_launch_rdp(e):
+        try:
+            launch_elekon_rdp(txt_rdp_path.value)
+            notify("Elekon.rdp запущен. Логин: mskm2 | Пароль: 1232", "info")
+        except Exception as ex:
+            notify(f"Не удалось открыть RDP: {ex}", "error")
+
+    def on_set_date(days_offset: int):
+        target = datetime.now() + timedelta(days=days_offset)
+        txt_ship_date.value = target.strftime("%d.%m.%Y")
+        page.update()
+
+    def on_parse_elekon(e=None):
+        raw = txt_elekon_paste.value or ""
+        records, skipped = parse_elekon_table(
+            raw,
+            filter_date=txt_ship_date.value,
+            use_date_filter=sw_filter_by_date.value
+        )
+        state["shipment_records"] = records
+
+        ship_preview_container.controls.clear()
+        if not records:
+            ship_status_text.value = (
+                f"Записи не распознаны (отфильтровано по дате: {skipped}). "
+                "Проверьте выбранную дату или скопируйте строки из Elekon."
+            )
+            ship_status_text.color = ft.Colors.AMBER_400
+            btn_apply_shipment.disabled = True
+        else:
+            ship_status_text.value = (
+                f"Распознано позиций: {len(records)}"
+                + (f" (пропущено за другие даты: {skipped})" if skipped else "")
+            )
+            ship_status_text.color = ft.Colors.GREEN_400
+            btn_apply_shipment.disabled = False
+
+            cols = [
+                ft.DataColumn(ft.Text("Клиент", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Сч/Н", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.BOLD, size=12)),
+            ]
+            rows = []
+            for rec in records[:50]:
+                rows.append(
+                    ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(rec["client"][:42], size=12)),
+                        ft.DataCell(ft.Text(rec["ps"], size=12)),
+                        ft.DataCell(ft.Text(rec["schn"], size=12)),
+                        ft.DataCell(ft.Text(rec["rn_text"], size=12, color=ft.Colors.AMBER_300)),
+                    ])
+                )
+            ship_preview_container.controls.append(
+                ft.Row([
+                    ft.DataTable(
+                        columns=cols,
+                        rows=rows,
+                        border=ft.Border.all(1, "#334155"),
+                        heading_row_color="#1E293B",
+                        data_row_min_height=34
+                    )
+                ], scroll=ft.ScrollMode.AUTO)
+            )
+        page.update()
+
+    def on_paste_clipboard(e):
+        clip_text = read_windows_clipboard()
+        if not clip_text.strip():
+            notify("Буфер обмена пуст. Скопируйте строки в Elekon (Ctrl+C).", "warning")
+            return
+        txt_elekon_paste.value = clip_text
+        on_parse_elekon()
+
+    async def on_apply_shipment_click(e):
+        if not state["shipment_records"]:
+            notify("Сначала вставьте и распознайте строки из Elekon!", "warning")
+            return
+        real_pos = resolve_shortcut(state["posylka_path"])
+        if not real_pos or not os.path.exists(real_pos):
+            notify("Не выбран файл Посылки! Укажите путь к Посылке в разделе «Сведение накладных».", "error")
+            return
+
+        date_tag = (txt_ship_date.value or datetime.now().strftime("%d.%m.%Y")).replace("/", ".")
+        default_name = f"Посылка_ОТГРУЗКА_{date_tag}.xlsx"
+        save_dir = settings.get("save_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
+
+        try:
+            chosen_path = await picker_save_shipment.save_file(
+                dialog_title="Сохранить Посылку с номерами р/н",
+                file_name=default_name,
+                initial_directory=save_dir,
+                allowed_extensions=["xlsx"]
+            )
+            if not chosen_path:
+                return
+            out_path = chosen_path if chosen_path.endswith(".xlsx") else chosen_path + ".xlsx"
+        except Exception:
+            os.makedirs(save_dir, exist_ok=True)
+            out_path = os.path.join(save_dir, default_name)
+
+        btn_apply_shipment.disabled = True
+        ship_status_text.value = "Копирование Посылки в локальный буфер и проставление р/н..."
+        ship_status_text.color = ft.Colors.BLUE_300
+        page.update()
+
+        def ship_worker():
+            try:
+                res = apply_filial_shipment_to_posylka(
+                    real_pos,
+                    state["shipment_records"],
+                    out_path,
+                    make_backup=settings.get("backup_results", True)
+                )
+                nf_controls = []
+                if res["not_found"]:
+                    nf_controls.append(
+                        ft.Text(
+                            f"Не найдено в Посылке ({len(res['not_found'])} шт.):",
+                            weight=ft.FontWeight.BOLD,
+                            color=ft.Colors.AMBER_400,
+                            size=13
+                        )
+                    )
+                    for r in res["not_found"][:20]:
+                        nf_controls.append(
+                            ft.Text(
+                                f"• {r['client']} | PS {r['ps']} | Сч/Н {r['schn']} | {r['rn_text']}",
+                                color=ft.Colors.AMBER_200,
+                                size=12
+                            )
+                        )
+
+                ship_result_box.content = ft.Container(
+                    bgcolor="#1E293B",
+                    border_radius=12,
+                    padding=18,
+                    border=ft.Border.all(1, "#334155"),
+                    content=ft.Column(
+                        spacing=12,
+                        controls=[
+                            ft.Text("Отчёт по отгрузке с филиала", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                            ft.Row(
+                                spacing=15,
+                                controls=[
+                                    stat_mini_card("Из Elekon", str(res["total_records"]), ft.Colors.BLUE_400),
+                                    stat_mini_card("Обновлено строк", str(res["updated_rows"]), ft.Colors.GREEN_400),
+                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), ft.Colors.CYAN_400),
+                                    stat_mini_card("Не найдено", str(len(res["not_found"])), ft.Colors.RED_400),
+                                ]
+                            ),
+                            *nf_controls
+                        ]
+                    )
+                )
+                ship_result_box.visible = True
+                ship_status_text.value = f"Готово! Обновлено строк: {res['updated_rows']}. Сохранено: {res['output_path']}"
+                ship_status_text.color = ft.Colors.GREEN_400
+                notify(f"Отгрузка проставлена! Обновлено строк: {res['updated_rows']}", "success")
+                if os.path.exists(os.path.dirname(res["output_path"])):
+                    subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
+            except Exception as ex:
+                ship_status_text.value = f"Ошибка: {ex}"
+                ship_status_text.color = ft.Colors.RED_400
+                notify(f"Ошибка при проставлении отгрузки: {ex}", "error")
+            finally:
+                btn_apply_shipment.disabled = False
+                page.update()
+
+        threading.Thread(target=ship_worker, daemon=True).start()
+
+    btn_apply_shipment = ft.Button(
+        content=ft.Row(
+            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ В ПОСЫЛКЕ (.XLSX)", weight=ft.FontWeight.BOLD)],
+            alignment=ft.MainAxisAlignment.CENTER
+        ),
+        on_click=on_apply_shipment_click,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor="#F59E0B", color=ft.Colors.BLACK, shape=ft.RoundedRectangleBorder(radius=10)),
+        height=52,
+        expand=True
+    )
+
+    view_filial_shipment = ft.Column(
+        scroll=ft.ScrollMode.AUTO,
+        spacing=18,
+        controls=[
+            ft.Text("Отгрузка клиенту с филиала", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            ft.Text(
+                "Проставляет «р/н № от ДД.ММ.ГГг» из Elekon в Посылку и закрашивает отгруженные строки в оранжевый (#FFC000) без блокировки сетевого файла",
+                size=14,
+                color=ft.Colors.WHITE_54
+            ),
+            ft.Container(
+                bgcolor="#1E293B",
+                border_radius=12,
+                padding=18,
+                border=ft.Border.all(1, "#334155"),
+                content=ft.Column(
+                    spacing=12,
+                    controls=[
+                        ft.Text("Шаг 1. Elekon (удалённый рабочий стол)", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Row(
+                            spacing=10,
+                            controls=[
+                                txt_rdp_path,
+                                ft.Button(
+                                    content=ft.Text("Обзор"),
+                                    on_click=pick_rdp_click,
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=44
+                                ),
+                                ft.Button(
+                                    content=ft.Row([ft.Icon(ft.Icons.DESKTOP_WINDOWS, size=18), ft.Text("Открыть Elekon.rdp")], spacing=6),
+                                    on_click=on_launch_rdp,
+                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                                    height=44
+                                ),
+                            ]
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            controls=[
+                                ft.Text("Доступ: логин mskm2 | пароль 1232", size=13, color=ft.Colors.AMBER_300),
+                                ft.Button(
+                                    content=ft.Text("Копировать логин"),
+                                    on_click=lambda _: (copy_to_windows_clipboard("mskm2"), notify("Логин mskm2 скопирован", "info")),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=34
+                                ),
+                                ft.Button(
+                                    content=ft.Text("Копировать пароль"),
+                                    on_click=lambda _: (copy_to_windows_clipboard("1232"), notify("Пароль 1232 скопирован", "info")),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=34
+                                ),
+                            ]
+                        ),
+                    ]
+                )
+            ),
+            ft.Container(
+                bgcolor="#1E293B",
+                border_radius=12,
+                padding=18,
+                border=ft.Border.all(1, "#334155"),
+                content=ft.Column(
+                    spacing=12,
+                    controls=[
+                        ft.Text("Шаг 2. Выберите день и вставьте таблицу из Elekon", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Row(
+                            spacing=12,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                txt_ship_date,
+                                ft.Button(
+                                    content=ft.Text("Сегодня"),
+                                    on_click=lambda _: on_set_date(0),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=42
+                                ),
+                                ft.Button(
+                                    content=ft.Text("Вчера"),
+                                    on_click=lambda _: on_set_date(-1),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=42
+                                ),
+                                sw_filter_by_date,
+                            ]
+                        ),
+                        txt_elekon_paste,
+                        ft.Row(
+                            spacing=12,
+                            controls=[
+                                ft.Button(
+                                    content=ft.Row([ft.Icon(ft.Icons.CONTENT_PASTE, size=18), ft.Text("Вставить из буфера")], spacing=6),
+                                    on_click=on_paste_clipboard,
+                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                                    height=46
+                                ),
+                                ft.Button(
+                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH, size=18), ft.Text("Просчитать таблицу")], spacing=6),
+                                    on_click=on_parse_elekon,
+                                    style=ft.ButtonStyle(bgcolor="#0D9488", color=ft.Colors.WHITE),
+                                    height=46
+                                ),
+                                ft.Button(
+                                    content=ft.Text("Очистить"),
+                                    on_click=lambda _: (
+                                        setattr(txt_elekon_paste, "value", ""),
+                                        on_parse_elekon()
+                                    ),
+                                    style=ft.ButtonStyle(bgcolor="#475569", color=ft.Colors.WHITE),
+                                    height=46
+                                ),
+                            ]
+                        ),
+                        ship_status_text,
+                        ship_preview_container,
+                    ]
+                )
+            ),
+            ft.Row([btn_apply_shipment]),
+            ship_result_box,
+        ]
+    )
 
     dashboard_cards = ft.Column(spacing=20)
 
@@ -649,13 +1018,13 @@ def main(page: ft.Page):
                     spacing=10,
                     controls=[
                         ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_400),
-                        ft.Text("Версия: 2.4 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
+                        ft.Text("Версия: 2.5 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
                         ft.Divider(color="#334155"),
                         ft.Text(
                             "Программа копирует сетевые таблицы во временный локальный буфер (не блокируя сетевые оригиналы и не отбирая «первую руку» у коллег), "
                             "находит нижнюю незаполненную посылку (оба блока: Печатные платы и Филиал Электроконнект), "
                             "заполняет «Фирма», «Счет пп», «По счету», «ОТК» и «Доставка» (ДМ, СДЭК, К, Самовывоз), "
-                            "сортирует позиции и сохраняет оформленный Excel-файл.",
+                            "а также позволяет разносить номера р/н из Elekon ('Отгрузка клиенту с филиала') с оранжевой заливкой.",
                             size=14,
                             color=ft.Colors.WHITE_70
                         )
@@ -671,6 +1040,7 @@ def main(page: ft.Page):
     pages = [
         dashboard_cards,
         view_reconcile,
+        view_filial_shipment,
         view_preview,
         view_history,
         view_settings,
@@ -683,9 +1053,9 @@ def main(page: ft.Page):
         idx = e.control.selected_index
         if idx == 0:
             refresh_dashboard()
-        elif idx == 2:
-            load_preview_data()
         elif idx == 3:
+            load_preview_data()
+        elif idx == 4:
             refresh_history()
         content_area.content = pages[idx]
         page.update()
@@ -694,13 +1064,14 @@ def main(page: ft.Page):
         selected_index=1,
         label_type=ft.NavigationRailLabelType.ALL,
         min_width=110,
-        min_extended_width=220,
+        min_extended_width=230,
         extended=True,
         bgcolor="#1E293B",
         on_change=on_nav_change,
         destinations=[
             ft.NavigationRailDestination(icon=ft.Icons.DASHBOARD_OUTLINED, selected_icon=ft.Icons.DASHBOARD, label="Главная"),
             ft.NavigationRailDestination(icon=ft.Icons.MERGE_TYPE_OUTLINED, selected_icon=ft.Icons.MERGE_TYPE, label="Сведение накладных"),
+            ft.NavigationRailDestination(icon=ft.Icons.LOCAL_SHIPPING_OUTLINED, selected_icon=ft.Icons.LOCAL_SHIPPING, label="Отгрузка с филиала"),
             ft.NavigationRailDestination(icon=ft.Icons.TABLE_VIEW_OUTLINED, selected_icon=ft.Icons.TABLE_VIEW, label="Предпросмотр"),
             ft.NavigationRailDestination(icon=ft.Icons.HISTORY_OUTLINED, selected_icon=ft.Icons.HISTORY, label="История операций"),
             ft.NavigationRailDestination(icon=ft.Icons.SETTINGS_OUTLINED, selected_icon=ft.Icons.SETTINGS, label="Настройки"),
