@@ -134,7 +134,6 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
         if len(parts) < 4:
             continue
 
-        # Ищем дату операции (ДД.ММ.ГГГГ ...) в строке
         op_date_full = ""
         date_idx = -1
         for idx, p in enumerate(parts):
@@ -154,7 +153,6 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
         schn = ""
         qty = None
 
-        # Ищем числовые колонки до даты: PS, Номер документа, Сч/Н, Количество
         end_search = date_idx if date_idx > 0 else len(parts)
         num_indices = [i for i in range(1, end_search) if re.match(r'^\d+$', parts[i])]
 
@@ -190,12 +188,18 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
     return records, skipped_by_date
 
 
-def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_path: str, make_backup: bool = True):
+def apply_filial_shipment_to_posylka(
+    posylka_path: str,
+    records: list,
+    output_path: str = None,
+    make_backup: bool = True,
+    backup_dir: str = None
+):
     """
-    Копирует Посылку во временную локальную папку (не блокируя сетевой файл),
-    находит незакрытые строки СТРОГО в блоке 'филиал' (не трогая 'Печатные платы')
-    с точным совпадением PS + Сч/Н + Количество (Отгрузить!/Получено) и проверкой даты блока.
-    Каждая запись из Elekon применяется ровно один раз (1-к-1).
+    Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
+    СТРОГО в блоке 'филиал' (не трогая 'Печатные платы') по (PS + Сч/Н + Кол-во + Дата),
+    проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строку (#FFC000),
+    после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
     real_pos = resolve_shortcut(posylka_path)
     if not real_pos or not os.path.exists(real_pos):
@@ -204,15 +208,23 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
     if not records:
         raise ValueError("Нет записей для внесения в Посылку.")
 
-    if make_backup and os.path.exists(output_path):
-        b_dir = os.path.join(os.path.dirname(output_path), "Backups")
+    target_path = output_path if output_path else real_pos
+
+    if make_backup and os.path.exists(target_path):
+        b_dir = backup_dir if backup_dir else os.path.join(os.path.dirname(target_path), "Backups")
         os.makedirs(b_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        shutil.copy2(output_path, os.path.join(b_dir, f"{ts}_{os.path.basename(output_path)}"))
+        try:
+            shutil.copy2(target_path, os.path.join(b_dir, f"{ts}_{os.path.basename(target_path)}"))
+        except Exception:
+            with open(target_path, 'rb') as f_src, open(os.path.join(b_dir, f"{ts}_{os.path.basename(target_path)}"), 'wb') as f_dst:
+                shutil.copyfileobj(f_src, f_dst)
 
     temp_dir = tempfile.mkdtemp(prefix="pcb_ship_")
     try:
         local_pos = copy_to_local_temp(real_pos, temp_dir, "posylka_ship")
+        tmp_out = os.path.join(temp_dir, "posylka_ship_out.xlsx")
+
         wb = openpyxl.load_workbook(local_pos)
         ws = wb['Посылка'] if 'Посылка' in wb.sheetnames else wb.active
 
@@ -228,7 +240,6 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
 
             if "ОТПРАВКА" in c4_str or "ОТПРАВКА" in c5_str:
                 in_filial = False
-                # Извлекаем дату отправки из заголовка блока (первая дата после 'ОТПРАВКА')
                 banner = c4_str if "ОТПРАВКА" in c4_str else c5_str
                 current_block_date = parse_date_obj(banner)
                 continue
@@ -268,7 +279,6 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
                 "used": False
             })
 
-        # Идём от самых свежих (нижних) строк к более старым
         filial_candidates.reverse()
 
         updated_rows = 0
@@ -283,12 +293,10 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
             rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
 
             def date_ok(cand):
-                # Накладная не может закрывать посылку, отправленную позже даты самой накладной
                 if rec_date and cand["block_date"] and cand["block_date"] > rec_date:
                     return False
                 return True
 
-            # Кандидаты с тем же PS и Сч/Н и допустимой датой
             same_key = [
                 c for c in filial_candidates
                 if not c["used"] and c["ps"] == rec_ps and c["schn"] == rec_sn and date_ok(c)
@@ -296,21 +304,18 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
 
             chosen = None
 
-            # Приоритет 1: незакрытая строка с точным совпадением по 'Отгрузить!'
             if rec_qty is not None:
                 for c in same_key:
                     if not c["has_rn"] and c["qty_otg"] == rec_qty:
                         chosen = c
                         break
 
-            # Приоритет 2: незакрытая строка с точным совпадением по 'Получено' (до скобки, на случай техзапаса)
             if chosen is None and rec_qty is not None:
                 for c in same_key:
                     if not c["has_rn"] and c["qty_pol"] == rec_qty:
                         chosen = c
                         break
 
-            # Приоритет 3: если в Elekon количество не распозналось вообще — берём первую незакрытую
             if chosen is None and rec_qty is None:
                 for c in same_key:
                     if not c["has_rn"]:
@@ -333,7 +338,6 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
                 chosen["has_rn"] = True
                 updated_rows += 1
             else:
-                # Проверяем, не закрыта ли уже точно такая же строка (PS + Сч/Н + Кол-во) ранее
                 closed_match = None
                 for c in same_key:
                     if c["has_rn"] and (rec_qty is None or c["qty_otg"] == rec_qty or c["qty_pol"] == rec_qty):
@@ -350,15 +354,23 @@ def apply_filial_shipment_to_posylka(posylka_path: str, records: list, output_pa
                         "rn_text": f"{rec['rn_text']}{qty_note}"
                     })
 
-        wb.save(output_path)
+        wb.save(tmp_out)
         wb.close()
+
+        try:
+            shutil.copyfile(tmp_out, target_path)
+        except PermissionError:
+            raise PermissionError(
+                "Файл Посылки сейчас открыт в Excel! Закройте его на пару секунд и нажмите кнопку снова "
+                "(или нажмите «Сохранить копию...»)."
+            )
 
         return {
             "total_records": len(records),
             "updated_rows": updated_rows,
             "already_had_rn": already_had_rn,
             "not_found": not_found,
-            "output_path": output_path
+            "output_path": target_path
         }
     finally:
         cleanup_temp_dir(temp_dir)
