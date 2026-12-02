@@ -58,7 +58,7 @@ def _clean_digits(val) -> str:
 
 
 def _extract_int_qty(val):
-    """Извлекает основное целое число количества (например из '52(54.)' -> 52, из '20.' -> 20)."""
+    """Извлекает основное целое число количества (например из '52(54.)' -> 52, из '1701.' -> 1701)."""
     if val is None:
         return None
     if isinstance(val, (int, float)):
@@ -69,6 +69,45 @@ def _extract_int_qty(val):
     s = str(val).replace("\xa0", "").replace(" ", "").replace(",", ".").strip()
     m = re.match(r'^(\d+)', s)
     return int(m.group(1)) if m else None
+
+
+def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
+    """
+    Ищет комбинацию открытых строк (предпочитая более свежие),
+    которая в сумме по qty_field даёт ровно target_qty.
+    """
+    pool = [c for c in candidates if c.get(qty_field) is not None and 0 < c[qty_field] <= target_qty]
+    if len(pool) < 2:
+        return None
+
+    pool = pool[:25]
+    total_avail = sum(c[qty_field] for c in pool)
+    if total_avail < target_qty:
+        return None
+    if total_avail == target_qty:
+        return pool
+
+    suffix_sums = [0] * (len(pool) + 1)
+    for i in range(len(pool) - 1, -1, -1):
+        suffix_sums[i] = suffix_sums[i + 1] + pool[i][qty_field]
+
+    result = []
+
+    def dfs(idx: int, curr_sum: int, chosen: list) -> bool:
+        if curr_sum == target_qty:
+            result.extend(chosen)
+            return True
+        if idx >= len(pool) or curr_sum > target_qty or curr_sum + suffix_sums[idx] < target_qty:
+            return False
+        chosen.append(pool[idx])
+        if dfs(idx + 1, curr_sum + pool[idx][qty_field], chosen):
+            return True
+        chosen.pop()
+        return dfs(idx + 1, curr_sum, chosen)
+
+    if dfs(0, 0, []):
+        return result
+    return None
 
 
 def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_filter: bool = False):
@@ -95,7 +134,6 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
         qty_col = None
         header_row_idx = None
 
-        # 1. Ищем строку заголовков таблицы ('Реализация...', 'Номенклатура', 'Количество')
         for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=30, values_only=True), start=1):
             row_strs = [str(c).strip() if c is not None else "" for c in row]
             c_doc = c_nom = c_qty = None
@@ -123,7 +161,6 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
         skipped_by_date = 0
         skipped_other = 0
 
-        # 2. Разбираем строки отчёта
         for row in ws.iter_rows(min_row=header_row_idx + 1, values_only=True):
             if not row or len(row) <= max(doc_col, nom_col, qty_col):
                 continue
@@ -143,8 +180,8 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
                 skipped_other += 1
                 continue
 
-            doc_num = m_doc.group(1)   # например '144' или '1'
-            doc_date = m_doc.group(2)  # например '21.04.2026'
+            doc_num = m_doc.group(1)
+            doc_date = m_doc.group(2)
 
             if target_date and doc_date != target_date:
                 skipped_by_date += 1
@@ -169,9 +206,6 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
             })
 
         wb.close()
-
-        # Сортируем хронологически (от ранних к поздним), чтобы при выгрузке за месяц/год
-        # ранние реализации закрывали ранние посылки, а поздние — более свежие
         records.sort(key=lambda x: (x["date_obj"] or datetime.min.date(), int(x["doc_num"])))
 
         return records, skipped_by_date, skipped_other
@@ -189,7 +223,7 @@ def apply_pp_shipment_to_posylka(
     """
     Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
     СТРОГО в первом блоке 'Печатные платы' (не трогая блок 'филиал')
-    по точному совпадению PS + Количество (Отгрузить!/Получено) и проверке даты блока.
+    по PS + Количество (1-к-1, сборная сумма строк или полное закрытие по колонке 'По счету') + Дата.
     Проставляет 'р/н {Номер} от {ДД.ММ.ГГ}' в колонку L (12) и закрашивает строку (A–L) в розовый #FF99CC.
     Записывает результат прямо в target_path (по умолчанию — в исходную Посылку).
     """
@@ -250,34 +284,50 @@ def apply_pp_shipment_to_posylka(
             curr_rn = ws.cell(row=r, column=12).value
             has_rn = curr_rn is not None and str(curr_rn).strip() != ""
 
-            qty_otg = _extract_int_qty(ws.cell(row=r, column=7).value)  # Колонка G: Отгрузить!
+            qty_inv = _extract_int_qty(ws.cell(row=r, column=5).value)  # Колонка E: По счету
             qty_pol = _extract_int_qty(ws.cell(row=r, column=6).value)  # Колонка F: Получено
+            qty_otg = _extract_int_qty(ws.cell(row=r, column=7).value)  # Колонка G: Отгрузить!
 
             pp_candidates.append({
                 "row": r,
                 "ps": c_ps,
-                "qty_otg": qty_otg,
+                "qty_inv": qty_inv,
                 "qty_pol": qty_pol,
+                "qty_otg": qty_otg,
                 "block_date": current_block_date,
                 "has_rn": has_rn,
                 "used": False
             })
 
-        # Идём снизу вверх (от ближайших по дате к более ранним)
+        # Идём снизу вверх (от самых свежих к более ранним)
         pp_candidates.reverse()
 
         updated_rows = 0
         already_had_rn = 0
         not_found = []
 
-        # 2. Для каждой позиции из 1С ищем ОДНУ подходящую строку (PS + Кол-во + Дата)
+        def mark_row(cand, rn_text: str):
+            r = cand["row"]
+            rn_cell = ws.cell(row=r, column=12)
+            rn_cell.value = rn_text
+            rn_cell.font = FONT_RN
+            rn_cell.alignment = ALIGN_CENTER
+
+            for col_i in range(1, 13):
+                cell = ws.cell(row=r, column=col_i)
+                cell.fill = FILL_PP_SHIPPED
+                cell.border = THICK_BORDER
+
+            cand["used"] = True
+            cand["has_rn"] = True
+
+        # 2. Для каждой позиции из 1С ищем подходящую строку или набор строк
         for rec in records:
             rec_ps = rec["ps"]
             rec_qty = rec.get("qty")
             rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
 
             def date_ok(cand):
-                # Реализация не может закрывать посылку, отправленную позже даты документа 1С
                 if rec_date and cand["block_date"] and cand["block_date"] > rec_date:
                     return False
                 return True
@@ -286,51 +336,62 @@ def apply_pp_shipment_to_posylka(
                 c for c in pp_candidates
                 if not c["used"] and c["ps"] == rec_ps and date_ok(c)
             ]
+            open_same_key = [c for c in same_key if not c["has_rn"]]
 
-            chosen = None
+            chosen_list = []
 
-            # Приоритет 1: незакрытая строка с точным совпадением по 'Отгрузить!'
+            # Приоритет 1: точное совпадение 1 строки по 'Отгрузить!'
             if rec_qty is not None:
-                for c in same_key:
-                    if not c["has_rn"] and c["qty_otg"] == rec_qty:
-                        chosen = c
+                for c in open_same_key:
+                    if c["qty_otg"] == rec_qty:
+                        chosen_list = [c]
                         break
 
-            # Приоритет 2: незакрытая строка с точным совпадением по 'Получено' (до скобки)
-            if chosen is None and rec_qty is not None:
-                for c in same_key:
-                    if not c["has_rn"] and c["qty_pol"] == rec_qty:
-                        chosen = c
+            # Приоритет 2: точное совпадение 1 строки по 'Получено' (до скобки)
+            if not chosen_list and rec_qty is not None:
+                for c in open_same_key:
+                    if c["qty_pol"] == rec_qty:
+                        chosen_list = [c]
                         break
 
-            # Приоритет 3: если количество не указано
-            if chosen is None and rec_qty is None:
-                for c in same_key:
-                    if not c["has_rn"]:
-                        chosen = c
-                        break
+            # Приоритет 3: сборная отгрузка — несколько открытых строк в сумме дают ровно rec_qty (по 'Отгрузить!')
+            if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
+                subset = _find_exact_subset(open_same_key, rec_qty, "qty_otg")
+                if subset:
+                    chosen_list = subset
 
-            if chosen is not None:
-                r = chosen["row"]
-                rn_cell = ws.cell(row=r, column=12)
-                rn_cell.value = rec["rn_text"]
-                rn_cell.font = FONT_RN
-                rn_cell.alignment = ALIGN_CENTER
+            # Приоритет 4: сборная отгрузка по 'Получено'
+            if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
+                subset = _find_exact_subset(open_same_key, rec_qty, "qty_pol")
+                if subset:
+                    chosen_list = subset
 
-                # Красим строку A–L в розовый #FF99CC с жирными границами, не сбивая цвет шрифтов A–K
-                for col_i in range(1, 13):
-                    cell = ws.cell(row=r, column=col_i)
-                    cell.fill = FILL_PP_SHIPPED
-                    cell.border = THICK_BORDER
+            # Приоритет 5: в 1С отгружено полное количество по счёту (rec_qty == По счету),
+            # а открытые строки в Посылке в сумме <= rec_qty (например 1701 из 1728, когда остаток был на складе)
+            if not chosen_list and rec_qty is not None and open_same_key:
+                inv_matched = [c for c in open_same_key if c["qty_inv"] == rec_qty]
+                if inv_matched:
+                    inv_sum = sum(c["qty_otg"] or c["qty_pol"] or 0 for c in inv_matched)
+                    if inv_sum <= rec_qty:
+                        chosen_list = inv_matched
 
-                chosen["used"] = True
-                chosen["has_rn"] = True
-                updated_rows += 1
+            # Приоритет 6: если количество в 1С не указано
+            if not chosen_list and rec_qty is None and open_same_key:
+                chosen_list = [open_same_key[0]]
+
+            if chosen_list:
+                for c in chosen_list:
+                    mark_row(c, rec["rn_text"])
+                    updated_rows += 1
             else:
-                # Проверяем, не закрыта ли уже такая же позиция ранее
                 closed_match = None
                 for c in same_key:
-                    if c["has_rn"] and (rec_qty is None or c["qty_otg"] == rec_qty or c["qty_pol"] == rec_qty):
+                    if c["has_rn"] and (
+                        rec_qty is None
+                        or c["qty_otg"] == rec_qty
+                        or c["qty_pol"] == rec_qty
+                        or c["qty_inv"] == rec_qty
+                    ):
                         closed_match = c
                         break
 
@@ -338,7 +399,12 @@ def apply_pp_shipment_to_posylka(
                     closed_match["used"] = True
                     already_had_rn += 1
                 else:
-                    qty_note = f" (кол-во {rec_qty} шт.)" if rec_qty is not None else ""
+                    qty_note = f" (в 1С {rec_qty} шт." if rec_qty is not None else ""
+                    if open_same_key and rec_qty is not None:
+                        open_sum = sum(c["qty_otg"] or 0 for c in open_same_key)
+                        qty_note += f", в Посылке открыто {len(open_same_key)} стр. на сумму {open_sum} шт.)"
+                    elif qty_note:
+                        qty_note += ")"
                     not_found.append({
                         **rec,
                         "rn_text": f"{rec['rn_text']}{qty_note}"
