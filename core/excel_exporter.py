@@ -40,6 +40,20 @@ def _safe_copy_read_only(src_path, dst_path):
             shutil.copyfileobj(f_src, f_dst)
 
 
+def _safe_overwrite_target(tmp_out_path, output_path):
+    """
+    Безопасно записывает готовый локальный файл поверх целевого (в том числе прямо в Посылку).
+    Если файл открыт в Excel, выдаёт понятное сообщение без повреждения оригинала.
+    """
+    try:
+        shutil.copyfile(tmp_out_path, output_path)
+    except PermissionError:
+        raise PermissionError(
+            "Файл Посылки сейчас открыт в Excel! Закройте его на пару секунд и нажмите кнопку снова "
+            "(или нажмите «Сохранить копию...»)."
+        )
+
+
 def write_styled_row(ws, row_idx, row_dict):
     is_samovyvoz = (row_dict.get('Доставка') == 'Самовывоз')
     ws.row_dimensions[row_idx].height = 28
@@ -80,20 +94,19 @@ def write_styled_row(ws, row_idx, row_dict):
 
 def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=None, stats=None):
     """
-    Сохраняет итоговый Excel-файл строго из локальной временной копии,
-    никогда не открывая сетевой оригинал 'Посылки' напрямую.
+    Собирает итоговый Excel строго в локальном временном файле, затем записывает
+    в output_path (может быть прямо исходной 'Посылкой').
     """
     if make_backup and os.path.exists(output_path):
         b_dir = backup_dir if backup_dir else os.path.join(os.path.dirname(output_path), "Backups")
-        if not os.path.exists(b_dir):
-            os.makedirs(b_dir)
+        os.makedirs(b_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         base_name = os.path.basename(output_path)
-        shutil.copy2(output_path, os.path.join(b_dir, f"{ts}_{base_name}"))
+        _safe_copy_read_only(output_path, os.path.join(b_dir, f"{ts}_{base_name}"))
 
-    # Используем уже готовую локальную временную копию Посылки либо делаем свежую локальную копию
     local_template = None
     own_temp_file = False
+    tmp_out = os.path.join(tempfile.gettempdir(), f"pcb_out_{uuid.uuid4().hex[:8]}.xlsx")
 
     if stats:
         cached_local = stats.get("local_posylka_copy")
@@ -104,8 +117,8 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
             _safe_copy_read_only(stats["source_posylka_path"], local_template)
             own_temp_file = True
 
-    if stats and local_template and os.path.exists(local_template):
-        try:
+    try:
+        if stats and local_template and os.path.exists(local_template):
             wb = openpyxl.load_workbook(local_template)
             ws = wb['Посылка'] if 'Посылка' in wb.sheetnames else wb.active
 
@@ -130,7 +143,7 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
             if ws.max_row >= last_hdr_row:
                 ws.delete_rows(last_hdr_row, ws.max_row - last_hdr_row + 1)
 
-            # 1. Восстанавливаем неприкосновенную шапку даты (сохраняя "Субботняя отгрузка" и цвета)
+            # 1. Восстанавливаем неприкосновенную шапку даты
             for c, val, fnt, fl, brd, aln in header_snapshot:
                 cell = ws.cell(row=last_hdr_row, column=c)
                 cell.value = val
@@ -165,23 +178,28 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
                     write_styled_row(ws, curr_r, f_row)
                     curr_r += 1
 
-            wb.save(output_path)
+            wb.save(tmp_out)
             wb.close()
-            return output_path
-        finally:
-            if own_temp_file and local_template and os.path.exists(local_template):
-                try:
-                    os.remove(local_template)
-                except Exception:
-                    pass
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Посылка"
+            ws.append(COLS_ORDER)
+            for idx, row_series in df.iterrows():
+                write_styled_row(ws, idx + 2, row_series.to_dict())
+            wb.save(tmp_out)
+            wb.close()
 
-    # Резервный экспорт, если вызван без stats
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Посылка"
-    ws.append(COLS_ORDER)
-    for idx, row_series in df.iterrows():
-        write_styled_row(ws, idx + 2, row_series.to_dict())
-    wb.save(output_path)
-    wb.close()
-    return output_path
+        _safe_overwrite_target(tmp_out, output_path)
+        return output_path
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except Exception:
+                pass
+        if own_temp_file and local_template and os.path.exists(local_template):
+            try:
+                os.remove(local_template)
+            except Exception:
+                pass
