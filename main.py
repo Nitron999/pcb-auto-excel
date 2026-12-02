@@ -18,6 +18,10 @@ from core.filial_shipment import (
     parse_elekon_table,
     apply_filial_shipment_to_posylka,
 )
+from core.pp_shipment import (
+    parse_1c_universal_report,
+    apply_pp_shipment_to_posylka,
+)
 
 
 def main(page: ft.Page):
@@ -38,10 +42,12 @@ def main(page: ft.Page):
         "pp_path": settings.get("last_pp", "") if settings.get("auto_load_files", True) else "",
         "filial_path": settings.get("last_filial", "") if settings.get("auto_load_files", True) else "",
         "rdp_path": settings.get("elekon_rdp_path", default_rdp),
+        "pp_1c_path": settings.get("last_pp_1c", ""),
         "result_df": None,
         "last_stats": None,
         "is_processing": False,
         "shipment_records": [],
+        "pp_shipment_records": [],
     }
 
     def get_local_backup_dir():
@@ -94,6 +100,16 @@ def main(page: ft.Page):
             txt_rdp_path.value = files[0].path
             page.update()
 
+    async def pick_pp_1c_click(e):
+        files = await picker_pp_1c.pick_files(allowed_extensions=["xlsx", "xls", "lnk"])
+        if files:
+            state["pp_1c_path"] = files[0].path
+            settings["last_pp_1c"] = files[0].path
+            save_settings(settings)
+            txt_pp_1c_path.value = files[0].path
+            page.update()
+            on_parse_pp_1c()
+
     async def pick_save_dir_click(e):
         directory = await picker_save_dir.get_directory_path()
         if directory:
@@ -141,12 +157,14 @@ def main(page: ft.Page):
     picker_pp = ft.FilePicker()
     picker_filial = ft.FilePicker()
     picker_rdp = ft.FilePicker()
+    picker_pp_1c = ft.FilePicker()
     picker_save_dir = ft.FilePicker()
     picker_save_file = ft.FilePicker()
     picker_save_shipment = ft.FilePicker()
+    picker_save_pp_shipment = ft.FilePicker()
     page.services.extend([
-        picker_posylka, picker_pp, picker_filial, picker_rdp,
-        picker_save_dir, picker_save_file, picker_save_shipment
+        picker_posylka, picker_pp, picker_filial, picker_rdp, picker_pp_1c,
+        picker_save_dir, picker_save_file, picker_save_shipment, picker_save_pp_shipment
     ])
 
     file_cards_container = ft.Column(spacing=15)
@@ -444,7 +462,7 @@ def main(page: ft.Page):
         )
 
     # ==========================================================================
-    # РАЗДЕЛ: ОТГРУЗКА КЛИЕНТУ С ФИЛИАЛА (ELEKON -> ПРЯМО В ПОСЫЛКУ р/н + #FFC000)
+    # РАЗДЕЛ: ОТГРУЗКА КЛИЕНТУ С ФИЛИАЛА (ELEKON -> ПОСЫЛКА р/н + #FFC000)
     # ==========================================================================
     txt_rdp_path = ft.TextField(
         label="Путь к Elekon.rdp",
@@ -817,6 +835,321 @@ def main(page: ft.Page):
         ]
     )
 
+    # ==========================================================================
+    # НОВЫЙ РАЗДЕЛ: ОТГРУЗКА ПЕЧАТНЫХ ПЛАТ ИЗ 1С -> ПОСЫЛКА р/н + #FF99CC
+    # ==========================================================================
+    txt_pp_1c_path = ft.TextField(
+        label="Excel-файл выгрузки из 1С (Универсальный отчет: Реализация → Товары)",
+        value=state["pp_1c_path"],
+        expand=True,
+        text_size=13,
+        border_color="#334155",
+        on_blur=lambda e: (
+            state.__setitem__("pp_1c_path", e.control.value.strip(' "')),
+            settings.__setitem__("last_pp_1c", e.control.value.strip(' "')),
+            save_settings(settings)
+        )
+    )
+
+    txt_pp_ship_date = ft.TextField(
+        label="Дата реализации (ДД.ММ.ГГГГ)",
+        value=datetime.now().strftime("%d.%m.%Y"),
+        width=210,
+        text_size=14,
+        border_color="#334155"
+    )
+    sw_pp_filter_date = ft.Switch(label="Брать только выбранную дату (если выкл — за весь период файла)", value=False)
+
+    pp_ship_status_text = ft.Text("Выберите Excel-файл из 1С (Универсальный отчет) и нажмите «Просчитать файл»...", size=13, color=ft.Colors.WHITE_70)
+    pp_ship_preview_container = ft.Column(spacing=6)
+    pp_ship_result_box = ft.Container(visible=False)
+
+    def on_set_pp_date(days_offset: int):
+        target = datetime.now() + timedelta(days=days_offset)
+        txt_pp_ship_date.value = target.strftime("%d.%m.%Y")
+        page.update()
+
+    def on_parse_pp_1c(e=None):
+        file_p = (txt_pp_1c_path.value or "").strip(' "')
+        if not file_p:
+            notify("Выберите Excel-файл выгрузки из 1С!", "warning")
+            return
+
+        pp_ship_status_text.value = "Чтение и разбор выгрузки из 1С..."
+        pp_ship_status_text.color = ft.Colors.BLUE_300
+        btn_apply_pp_direct.disabled = True
+        btn_apply_pp_copy.disabled = True
+        page.update()
+
+        def parse_worker():
+            try:
+                records, skipped_date, skipped_other = parse_1c_universal_report(
+                    file_p,
+                    filter_date=txt_pp_ship_date.value,
+                    use_date_filter=sw_pp_filter_date.value
+                )
+                state["pp_shipment_records"] = records
+                pp_ship_preview_container.controls.clear()
+
+                if not records:
+                    pp_ship_status_text.value = (
+                        f"Позиции с PS не найдены (отфильтровано по дате: {skipped_date}, прочих строк: {skipped_other})."
+                    )
+                    pp_ship_status_text.color = ft.Colors.AMBER_400
+                else:
+                    pp_ship_status_text.value = (
+                        f"Распознано позиций из 1С: {len(records)}"
+                        + (f" | пропущено за другие даты: {skipped_date}" if skipped_date else "")
+                        + (f" | трафаретов/черновиков: {skipped_other}" if skipped_other else "")
+                    )
+                    pp_ship_status_text.color = ft.Colors.GREEN_400
+                    btn_apply_pp_direct.disabled = False
+                    btn_apply_pp_copy.disabled = False
+
+                    cols = [
+                        ft.DataColumn(ft.Text("Дата", weight=ft.FontWeight.BOLD, size=12)),
+                        ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.BOLD, size=12)),
+                        ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.BOLD, size=12)),
+                        ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.BOLD, size=12)),
+                        ft.DataColumn(ft.Text("Номенклатура", weight=ft.FontWeight.BOLD, size=12)),
+                    ]
+                    rows = []
+                    # Показываем последние 50 (самые свежие) для наглядности
+                    for rec in list(reversed(records))[:50]:
+                        rows.append(
+                            ft.DataRow(cells=[
+                                ft.DataCell(ft.Text(rec["date"], size=12)),
+                                ft.DataCell(ft.Text(rec["ps"], size=12)),
+                                ft.DataCell(ft.Text(str(rec["qty"] if rec["qty"] is not None else "—"), size=12)),
+                                ft.DataCell(ft.Text(rec["rn_text"], size=12, color="#FF99CC")),
+                                ft.DataCell(ft.Text(rec["nomenclature"][:42], size=12)),
+                            ])
+                        )
+                    pp_ship_preview_container.controls.append(
+                        ft.Row([
+                            ft.DataTable(
+                                columns=cols,
+                                rows=rows,
+                                border=ft.Border.all(1, "#334155"),
+                                heading_row_color="#1E293B",
+                                data_row_min_height=34
+                            )
+                        ], scroll=ft.ScrollMode.AUTO)
+                    )
+            except Exception as ex:
+                pp_ship_status_text.value = f"Ошибка разбора файла 1С: {ex}"
+                pp_ship_status_text.color = ft.Colors.RED_400
+                notify(f"Ошибка 1С: {ex}", "error")
+            finally:
+                page.update()
+
+        threading.Thread(target=parse_worker, daemon=True).start()
+
+    def run_pp_shipment_apply(out_path: str = None, is_direct: bool = True):
+        if not state["pp_shipment_records"]:
+            notify("Сначала выберите и просчитайте файл из 1С!", "warning")
+            return
+
+        btn_apply_pp_direct.disabled = True
+        btn_apply_pp_copy.disabled = True
+        pp_ship_status_text.value = "Проставление р/н и розовое закрашивание ПП прямо в Посылке..." if is_direct else "Сохранение копии с р/н (ПП)..."
+        pp_ship_status_text.color = ft.Colors.BLUE_300
+        page.update()
+
+        def pp_worker():
+            try:
+                real_pos = resolve_shortcut(state["posylka_path"])
+                if not real_pos or not os.path.exists(real_pos):
+                    raise FileNotFoundError("Не выбран файл Посылки! Укажите путь в разделе «Сведение накладных».")
+
+                res = apply_pp_shipment_to_posylka(
+                    real_pos,
+                    state["pp_shipment_records"],
+                    output_path=out_path if not is_direct else real_pos,
+                    make_backup=settings.get("backup_results", True),
+                    backup_dir=get_local_backup_dir()
+                )
+                nf_controls = []
+                if res["not_found"]:
+                    nf_controls.append(
+                        ft.Text(
+                            f"Не найдено в блоке ПП ({len(res['not_found'])} шт., показаны последние 20):",
+                            weight=ft.FontWeight.BOLD,
+                            color=ft.Colors.AMBER_400,
+                            size=13
+                        )
+                    )
+                    for r in list(reversed(res["not_found"]))[:20]:
+                        nf_controls.append(
+                            ft.Text(
+                                f"• PS {r['ps']} | {r['rn_text']} | {r['nomenclature'][:40]}",
+                                color=ft.Colors.AMBER_200,
+                                size=12
+                            )
+                        )
+
+                pp_ship_result_box.content = ft.Container(
+                    bgcolor="#1E293B",
+                    border_radius=12,
+                    padding=18,
+                    border=ft.Border.all(1, "#334155"),
+                    content=ft.Column(
+                        spacing=12,
+                        controls=[
+                            ft.Text("Отчёт по отгрузке Печатных плат (1С)", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                            ft.Row(
+                                spacing=15,
+                                controls=[
+                                    stat_mini_card("Из 1С", str(res["total_records"]), ft.Colors.BLUE_400),
+                                    stat_mini_card("Закрашено строк", str(res["updated_rows"]), ft.Colors.GREEN_400),
+                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), ft.Colors.CYAN_400),
+                                    stat_mini_card("Не найдено", str(len(res["not_found"])), ft.Colors.RED_400),
+                                ]
+                            ),
+                            *nf_controls
+                        ]
+                    )
+                )
+                pp_ship_result_box.visible = True
+                if is_direct:
+                    pp_ship_status_text.value = f"Готово! Закрашено строк ПП прямо в Посылке: {res['updated_rows']}"
+                    notify(f"Печатные платы закрашены прямо в Посылке! Обновлено строк: {res['updated_rows']}", "success")
+                else:
+                    pp_ship_status_text.value = f"Готово! Закрашено строк ПП: {res['updated_rows']}. Копия: {res['output_path']}"
+                    notify(f"Копия сохранена! Закрашено строк ПП: {res['updated_rows']}", "success")
+                    if os.path.exists(os.path.dirname(res["output_path"])):
+                        subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
+                pp_ship_status_text.color = ft.Colors.GREEN_400
+            except Exception as ex:
+                pp_ship_status_text.value = f"Ошибка: {ex}"
+                pp_ship_status_text.color = ft.Colors.RED_400
+                notify(f"Ошибка: {ex}", "error")
+            finally:
+                btn_apply_pp_direct.disabled = False
+                btn_apply_pp_copy.disabled = False
+                page.update()
+
+        threading.Thread(target=pp_worker, daemon=True).start()
+
+    def on_apply_pp_direct_click(e):
+        run_pp_shipment_apply(out_path=None, is_direct=True)
+
+    async def on_apply_pp_copy_click(e):
+        if not state["pp_shipment_records"]:
+            notify("Сначала выберите и просчитайте файл из 1С!", "warning")
+            return
+        date_tag = datetime.now().strftime("%d.%m.%Y")
+        default_name = f"Посылка_ОТГРУЗКА_ПП_{date_tag}.xlsx"
+        save_dir = settings.get("save_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
+
+        try:
+            chosen_path = await picker_save_pp_shipment.save_file(
+                dialog_title="Сохранить копию Посылки (Печатные платы)",
+                file_name=default_name,
+                initial_directory=save_dir,
+                allowed_extensions=["xlsx"]
+            )
+            if not chosen_path:
+                return
+            out_path = chosen_path if chosen_path.endswith(".xlsx") else chosen_path + ".xlsx"
+        except Exception:
+            os.makedirs(save_dir, exist_ok=True)
+            out_path = os.path.join(save_dir, default_name)
+
+        run_pp_shipment_apply(out_path=out_path, is_direct=False)
+
+    btn_apply_pp_direct = ft.Button(
+        content=ft.Row(
+            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПП ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.BOLD)],
+            alignment=ft.MainAxisAlignment.CENTER
+        ),
+        on_click=on_apply_pp_direct_click,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor="#F472B6", color=ft.Colors.BLACK, shape=ft.RoundedRectangleBorder(radius=10)),
+        height=52,
+        expand=True
+    )
+
+    btn_apply_pp_copy = ft.Button(
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        on_click=on_apply_pp_copy_click,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        height=52,
+    )
+
+    view_pp_shipment = ft.Column(
+        scroll=ft.ScrollMode.AUTO,
+        spacing=18,
+        controls=[
+            ft.Text("Отгрузка Печатных плат (1С)", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            ft.Text(
+                "Проставляет «р/н № от ДД.ММ.ГГ» из 1С прямо в первый блок Посылки («Печатные платы», не трогая «филиал») и закрашивает строки розовым (#FF99CC)",
+                size=14,
+                color=ft.Colors.WHITE_54
+            ),
+            ft.Container(
+                bgcolor="#1E293B",
+                border_radius=12,
+                padding=18,
+                border=ft.Border.all(1, "#334155"),
+                content=ft.Column(
+                    spacing=12,
+                    controls=[
+                        ft.Text("Шаг 1. Выберите файл выгрузки из 1С (Универсальный отчет: Документ → Реализация → Товары)", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Row(
+                            spacing=10,
+                            controls=[
+                                txt_pp_1c_path,
+                                ft.Button(
+                                    content=ft.Row([ft.Icon(ft.Icons.FOLDER_OPEN, size=18), ft.Text("Выбрать Excel из 1С")], spacing=6),
+                                    on_click=pick_pp_1c_click,
+                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                                    height=44
+                                ),
+                            ]
+                        ),
+                        ft.Row(
+                            spacing=12,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                txt_pp_ship_date,
+                                ft.Button(
+                                    content=ft.Text("Сегодня"),
+                                    on_click=lambda _: on_set_pp_date(0),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=42
+                                ),
+                                ft.Button(
+                                    content=ft.Text("Вчера"),
+                                    on_click=lambda _: on_set_pp_date(-1),
+                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    height=42
+                                ),
+                                sw_pp_filter_date,
+                            ]
+                        ),
+                        ft.Row(
+                            spacing=12,
+                            controls=[
+                                ft.Button(
+                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH, size=18), ft.Text("Просчитать файл 1С")], spacing=6),
+                                    on_click=on_parse_pp_1c,
+                                    style=ft.ButtonStyle(bgcolor="#0D9488", color=ft.Colors.WHITE),
+                                    height=46
+                                ),
+                            ]
+                        ),
+                        pp_ship_status_text,
+                        pp_ship_preview_container,
+                    ]
+                )
+            ),
+            ft.Row([btn_apply_pp_direct, btn_apply_pp_copy], spacing=12),
+            pp_ship_result_box,
+        ]
+    )
+
     dashboard_cards = ft.Column(spacing=20)
 
     def refresh_dashboard():
@@ -863,7 +1196,6 @@ def main(page: ft.Page):
             )
         ]
 
-    # Быстрая первичная отрисовка карточек БЕЗ сетевых вызовов (исправляет белый экран!)
     refresh_file_cards(check_network=False)
 
     view_reconcile = ft.Column(
@@ -1096,12 +1428,12 @@ def main(page: ft.Page):
                     spacing=10,
                     controls=[
                         ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_400),
-                        ft.Text("Версия: 2.6 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
+                        ft.Text("Версия: 2.7 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
                         ft.Divider(color="#334155"),
                         ft.Text(
                             "Сводки читаются через локальный буфер (не отбирая «первую руку» у сотрудников). "
-                            "Сведение накладных и отгрузка с филиала (Elekon) записываются напрямую в файл Посылки "
-                            "с автоматической локальной страховкой (Backup).",
+                            "Сведение накладных, отгрузка с филиала (Elekon, #FFC000) и отгрузка Печатных плат (1С, #FF99CC) "
+                            "записываются напрямую в файл Посылки с автоматической локальной страховкой (Backup).",
                             size=14,
                             color=ft.Colors.WHITE_70
                         )
@@ -1115,6 +1447,7 @@ def main(page: ft.Page):
         dashboard_cards,
         view_reconcile,
         view_filial_shipment,
+        view_pp_shipment,
         view_preview,
         view_history,
         view_settings,
@@ -1127,9 +1460,9 @@ def main(page: ft.Page):
         idx = e.control.selected_index
         if idx == 0:
             refresh_dashboard()
-        elif idx == 3:
-            load_preview_data()
         elif idx == 4:
+            load_preview_data()
+        elif idx == 5:
             refresh_history()
         content_area.content = pages[idx]
         page.update()
@@ -1138,7 +1471,7 @@ def main(page: ft.Page):
         selected_index=1,
         label_type=ft.NavigationRailLabelType.ALL,
         min_width=110,
-        min_extended_width=230,
+        min_extended_width=235,
         extended=True,
         bgcolor="#1E293B",
         on_change=on_nav_change,
@@ -1146,6 +1479,7 @@ def main(page: ft.Page):
             ft.NavigationRailDestination(icon=ft.Icons.DASHBOARD_OUTLINED, selected_icon=ft.Icons.DASHBOARD, label="Главная"),
             ft.NavigationRailDestination(icon=ft.Icons.MERGE_TYPE_OUTLINED, selected_icon=ft.Icons.MERGE_TYPE, label="Сведение накладных"),
             ft.NavigationRailDestination(icon=ft.Icons.LOCAL_SHIPPING_OUTLINED, selected_icon=ft.Icons.LOCAL_SHIPPING, label="Отгрузка с филиала"),
+            ft.NavigationRailDestination(icon=ft.Icons.MEMORY_OUTLINED, selected_icon=ft.Icons.MEMORY, label="Отгрузка ПП (1С)"),
             ft.NavigationRailDestination(icon=ft.Icons.TABLE_VIEW_OUTLINED, selected_icon=ft.Icons.TABLE_VIEW, label="Предпросмотр"),
             ft.NavigationRailDestination(icon=ft.Icons.HISTORY_OUTLINED, selected_icon=ft.Icons.HISTORY, label="История операций"),
             ft.NavigationRailDestination(icon=ft.Icons.SETTINGS_OUTLINED, selected_icon=ft.Icons.SETTINGS, label="Настройки"),
@@ -1165,7 +1499,6 @@ def main(page: ft.Page):
         )
     )
 
-    # Фоновая проверка сетевых файлов и загрузка истории после мгновенной отрисовки окна
     def initial_background_load():
         try:
             refresh_file_cards(check_network=True)
