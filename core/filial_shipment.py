@@ -99,9 +99,52 @@ def _extract_int_qty(val):
             return int(val)
         except Exception:
             return None
-    s = str(val).strip()
+    s = str(val).replace("\xa0", "").replace(" ", "").strip()
     m = re.match(r'^(\d+)', s)
     return int(m.group(1)) if m else None
+
+
+def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
+    """
+    Ищет комбинацию незакрытых строк (предпочитая более свежие),
+    которая в сумме по qty_field даёт ровно target_qty.
+    """
+    pool = [c for c in candidates if c.get(qty_field) is not None and 0 < c[qty_field] <= target_qty]
+    if len(pool) < 2:
+        return None
+
+    # Ограничиваем глубину поиска до 25 последних кандидатов для мгновенной работы
+    pool = pool[:25]
+    total_avail = sum(c[qty_field] for c in pool)
+    if total_avail < target_qty:
+        return None
+    if total_avail == target_qty:
+        return pool
+
+    # Суффиксные суммы для быстрого отсечения
+    suffix_sums = [0] * (len(pool) + 1)
+    for i in range(len(pool) - 1, -1, -1):
+        suffix_sums[i] = suffix_sums[i + 1] + pool[i][qty_field]
+
+    result = []
+
+    def dfs(idx: int, curr_sum: int, chosen: list) -> bool:
+        if curr_sum == target_qty:
+            result.extend(chosen)
+            return True
+        if idx >= len(pool) or curr_sum > target_qty or curr_sum + suffix_sums[idx] < target_qty:
+            return False
+        # Пробуем взять текущий элемент
+        chosen.append(pool[idx])
+        if dfs(idx + 1, curr_sum + pool[idx][qty_field], chosen):
+            return True
+        chosen.pop()
+        # Пробуем пропустить текущий элемент
+        return dfs(idx + 1, curr_sum, chosen)
+
+    if dfs(0, 0, []):
+        return result
+    return None
 
 
 def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bool = True):
@@ -198,7 +241,8 @@ def apply_filial_shipment_to_posylka(
     """
     Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
     СТРОГО в блоке 'филиал' (не трогая 'Печатные платы') по (PS + Сч/Н + Кол-во + Дата),
-    проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строку (#FFC000),
+    включая сборные отгрузки (когда сумма нескольких открытых строк равна количеству в Elekon),
+    проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
     после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
     real_pos = resolve_shortcut(posylka_path)
@@ -285,7 +329,22 @@ def apply_filial_shipment_to_posylka(
         already_had_rn = 0
         not_found = []
 
-        # 2. Для каждой записи из Elekon ищем ОДНУ точно подходящую строку (PS + Сч/Н + Кол-во + Дата)
+        def mark_row(cand, rn_text: str):
+            r = cand["row"]
+            rn_cell = ws.cell(row=r, column=12)
+            rn_cell.value = rn_text
+            rn_cell.font = FONT_RN
+            rn_cell.alignment = ALIGN_CENTER
+
+            for col_i in range(1, 13):
+                cell = ws.cell(row=r, column=col_i)
+                cell.fill = FILL_SHIPPED
+                cell.border = THICK_BORDER
+
+            cand["used"] = True
+            cand["has_rn"] = True
+
+        # 2. Для каждой записи из Elekon ищем точное совпадение (1 строка или сумма нескольких строк)
         for rec in records:
             rec_ps = rec["ps"]
             rec_sn = rec["schn"]
@@ -301,42 +360,44 @@ def apply_filial_shipment_to_posylka(
                 c for c in filial_candidates
                 if not c["used"] and c["ps"] == rec_ps and c["schn"] == rec_sn and date_ok(c)
             ]
+            open_same_key = [c for c in same_key if not c["has_rn"]]
 
-            chosen = None
+            chosen_list = []
 
+            # Приоритет 1: точное совпадение 1 строки по 'Отгрузить!'
             if rec_qty is not None:
-                for c in same_key:
-                    if not c["has_rn"] and c["qty_otg"] == rec_qty:
-                        chosen = c
+                for c in open_same_key:
+                    if c["qty_otg"] == rec_qty:
+                        chosen_list = [c]
                         break
 
-            if chosen is None and rec_qty is not None:
-                for c in same_key:
-                    if not c["has_rn"] and c["qty_pol"] == rec_qty:
-                        chosen = c
+            # Приоритет 2: точное совпадение 1 строки по 'Получено' (до скобки)
+            if not chosen_list and rec_qty is not None:
+                for c in open_same_key:
+                    if c["qty_pol"] == rec_qty:
+                        chosen_list = [c]
                         break
 
-            if chosen is None and rec_qty is None:
-                for c in same_key:
-                    if not c["has_rn"]:
-                        chosen = c
-                        break
+            # Приоритет 3: сборная отгрузка — несколько открытых строк в сумме дают ровно rec_qty (по 'Отгрузить!')
+            if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
+                subset = _find_exact_subset(open_same_key, rec_qty, "qty_otg")
+                if subset:
+                    chosen_list = subset
 
-            if chosen is not None:
-                r = chosen["row"]
-                rn_cell = ws.cell(row=r, column=12)
-                rn_cell.value = rec["rn_text"]
-                rn_cell.font = FONT_RN
-                rn_cell.alignment = ALIGN_CENTER
+            # Приоритет 4: сборная отгрузка по 'Получено'
+            if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
+                subset = _find_exact_subset(open_same_key, rec_qty, "qty_pol")
+                if subset:
+                    chosen_list = subset
 
-                for col_i in range(1, 13):
-                    cell = ws.cell(row=r, column=col_i)
-                    cell.fill = FILL_SHIPPED
-                    cell.border = THICK_BORDER
+            # Приоритет 5: если количество в Elekon не распознано
+            if not chosen_list and rec_qty is None and open_same_key:
+                chosen_list = [open_same_key[0]]
 
-                chosen["used"] = True
-                chosen["has_rn"] = True
-                updated_rows += 1
+            if chosen_list:
+                for c in chosen_list:
+                    mark_row(c, rec["rn_text"])
+                    updated_rows += 1
             else:
                 closed_match = None
                 for c in same_key:
@@ -348,7 +409,12 @@ def apply_filial_shipment_to_posylka(
                     closed_match["used"] = True
                     already_had_rn += 1
                 else:
-                    qty_note = f" (кол-во {rec_qty} шт.)" if rec_qty is not None else ""
+                    qty_note = f" (в Elekon {rec_qty} шт." if rec_qty is not None else ""
+                    if open_same_key and rec_qty is not None:
+                        open_sum = sum(c["qty_otg"] or 0 for c in open_same_key)
+                        qty_note += f", в Посылке открыто {len(open_same_key)} стр. на сумму {open_sum} шт.)"
+                    elif qty_note:
+                        qty_note += ")"
                     not_found.append({
                         **rec,
                         "rn_text": f"{rec['rn_text']}{qty_note}"
