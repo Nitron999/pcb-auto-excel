@@ -44,6 +44,10 @@ def main(page: ft.Page):
         "shipment_records": [],
     }
 
+    def get_local_backup_dir():
+        base_dir = settings.get("save_dir") or os.path.join(os.path.expanduser("~"), "Desktop")
+        return os.path.join(base_dir, "Backups")
+
     def on_window_close(e):
         if state.get("last_stats") and state["last_stats"].get("temp_dir"):
             cleanup_temp_dir(state["last_stats"]["temp_dir"])
@@ -99,7 +103,19 @@ def main(page: ft.Page):
             notify(f"Папка сохранения изменена на: {directory}", "info")
             page.update()
 
-    async def on_save_click(e):
+    def on_save_direct_click(e):
+        """Записывает сведённую посылку сразу в исходный файл Посылки (без копий)."""
+        if state["result_df"] is None:
+            notify("Сначала выполните сведение посылки!", "warning")
+            return
+        real_pos = resolve_shortcut(state["posylka_path"])
+        if not real_pos or not os.path.exists(real_pos):
+            notify("Файл Посылки не найден! Проверьте путь.", "error")
+            return
+        perform_save(real_pos, is_direct=True)
+
+    async def on_save_copy_click(e):
+        """Запасной вариант: сохранить копию отдельно, если Посылка занята."""
         if state["result_df"] is None:
             notify("Сначала выполните сведение посылки!", "warning")
             return
@@ -108,19 +124,18 @@ def main(page: ft.Page):
 
         try:
             chosen_path = await picker_save_file.save_file(
-                dialog_title="Сохранить сведённую посылку",
+                dialog_title="Сохранить копию сведённой посылки",
                 file_name=default_name,
                 initial_directory=save_dir,
                 allowed_extensions=["xlsx"]
             )
             if chosen_path:
                 out_path = chosen_path if chosen_path.endswith(".xlsx") else chosen_path + ".xlsx"
-                perform_save(out_path)
+                perform_save(out_path, is_direct=False)
         except Exception:
-            if not os.path.exists(save_dir):
-                os.makedirs(save_dir, exist_ok=True)
+            os.makedirs(save_dir, exist_ok=True)
             out_path = os.path.join(save_dir, default_name)
-            perform_save(out_path)
+            perform_save(out_path, is_direct=False)
 
     picker_posylka = ft.FilePicker()
     picker_pp = ft.FilePicker()
@@ -134,29 +149,26 @@ def main(page: ft.Page):
         picker_save_dir, picker_save_file, picker_save_shipment
     ])
 
-    def update_file_path(key: str, new_path: str):
-        clean = new_path.strip(' "') if new_path else ""
-        state[key] = clean
-        if key == "posylka_path":
-            settings["last_posylka"] = clean
-        elif key == "pp_path":
-            settings["last_pp"] = clean
-        elif key == "filial_path":
-            settings["last_filial"] = clean
-        save_settings(settings)
-        refresh_file_cards()
-        page.update()
-
     file_cards_container = ft.Column(spacing=15)
 
-    def build_file_card(title: str, subtitle: str, state_key: str, on_browse_click):
-        resolved = resolve_shortcut(state[state_key]) if state[state_key] else ""
-        info = get_file_info(resolved)
-        status_color = ft.Colors.GREEN_400 if info["exists"] else ft.Colors.RED_400
-        status_icon = ft.Icons.CHECK_CIRCLE if info["exists"] else ft.Icons.ERROR_OUTLINE
+    def build_file_card(title: str, subtitle: str, state_key: str, on_browse_click, check_network: bool = True):
+        raw_path = state[state_key]
+        if check_network and raw_path:
+            resolved = resolve_shortcut(raw_path)
+            info = get_file_info(resolved)
+            status_color = ft.Colors.GREEN_400 if info["exists"] else ft.Colors.RED_400
+            status_icon = ft.Icons.CHECK_CIRCLE if info["exists"] else ft.Icons.ERROR_OUTLINE
+        elif raw_path:
+            info = {"exists": False, "status": "Проверка сети...", "name": os.path.basename(raw_path), "date": "..."}
+            status_color = ft.Colors.BLUE_300
+            status_icon = ft.Icons.HOURGLASS_TOP
+        else:
+            info = {"exists": False, "status": "Не выбран", "name": "—", "date": "—"}
+            status_color = ft.Colors.RED_400
+            status_icon = ft.Icons.ERROR_OUTLINE
 
         path_input = ft.TextField(
-            value=state[state_key],
+            value=raw_path,
             hint_text=r"Вставьте сетевой путь \\Fs01\... или выберите файл",
             expand=True,
             text_size=13,
@@ -221,12 +233,33 @@ def main(page: ft.Page):
             )
         )
 
-    def refresh_file_cards():
+    def refresh_file_cards(check_network: bool = True):
         file_cards_container.controls = [
-            build_file_card("1. Накладная (Посылка)", "Читается через локальную копию без блокировки сети", "posylka_path", pick_posylka_click),
-            build_file_card("2. Сводка ПП (Голова)", "База заказов головного офиса (ООО Печатные платы)", "pp_path", pick_pp_click),
-            build_file_card("3. Сводка Филиала", "База заказов филиала (ЭЛЕКТРОконнект)", "filial_path", pick_filial_click)
+            build_file_card("1. Накладная (Посылка)", "Запись идёт напрямую в этот файл (перед записью закройте его в Excel)", "posylka_path", pick_posylka_click, check_network=check_network),
+            build_file_card("2. Сводка ПП (Голова)", "Только чтение через локальную копию (первая рука не отнимается)", "pp_path", pick_pp_click, check_network=check_network),
+            build_file_card("3. Сводка Филиала", "Только чтение через локальную копию (первая рука не отнимается)", "filial_path", pick_filial_click, check_network=check_network)
         ]
+
+    def update_file_path(key: str, new_path: str):
+        clean = new_path.strip(' "') if new_path else ""
+        if clean == state[key]:
+            return
+        state[key] = clean
+        if key == "posylka_path":
+            settings["last_posylka"] = clean
+        elif key == "pp_path":
+            settings["last_pp"] = clean
+        elif key == "filial_path":
+            settings["last_filial"] = clean
+        save_settings(settings)
+        refresh_file_cards(check_network=False)
+        page.update()
+
+        def _bg_check():
+            refresh_file_cards(check_network=True)
+            page.update()
+
+        threading.Thread(target=_bg_check, daemon=True).start()
 
     progress_bar = ft.ProgressBar(value=0, color="#3B82F6", bgcolor="#1E293B", visible=False)
     progress_label = ft.Text("", size=13, color=ft.Colors.BLUE_300, visible=False)
@@ -234,13 +267,14 @@ def main(page: ft.Page):
     results_summary_box = ft.Container(visible=False)
     warnings_column = ft.Column(spacing=5)
 
-    def perform_save(out_path: str):
+    def perform_save(out_path: str, is_direct: bool = True):
         try:
             saved_file = export_to_excel(
                 state["result_df"],
                 out_path,
                 state["last_stats"]["row_statuses"],
                 make_backup=settings.get("backup_results", True),
+                backup_dir=get_local_backup_dir(),
                 stats=state["last_stats"]
             )
             add_history_record({
@@ -251,44 +285,46 @@ def main(page: ft.Page):
                 "matched": state["last_stats"]["matched_head"] + state["last_stats"]["matched_filial"],
                 "warnings_count": len(state["last_stats"]["warnings"]),
                 "output_path": saved_file,
-                "status": "Успешно"
+                "status": "Записано в Посылку" if is_direct else "Сохранена копия"
             })
-            notify(f"Готовый Excel сохранён:\n{saved_file}", "success")
-            folder = os.path.dirname(saved_file)
-            if os.path.exists(folder):
-                subprocess.Popen(f'explorer /select,"{saved_file}"')
+            if is_direct:
+                notify(f"Сведение записано прямо в Посылку:\n{saved_file}", "success")
+            else:
+                notify(f"Копия Excel сохранена:\n{saved_file}", "success")
+                folder = os.path.dirname(saved_file)
+                if os.path.exists(folder):
+                    subprocess.Popen(f'explorer /select,"{saved_file}"')
             refresh_dashboard()
             refresh_history()
+            page.update()
         except Exception as ex:
-            notify(f"Ошибка при сохранении Excel: {str(ex)}", "error")
+            notify(f"Ошибка при записи Excel: {str(ex)}", "error")
 
-    btn_save_excel = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.DOWNLOAD, size=20), ft.Text("СОХРАНИТЬ ИТОГОВЫЙ EXCEL (.XLSX)", weight=ft.FontWeight.BOLD)], alignment=ft.MainAxisAlignment.CENTER),
-        on_click=on_save_click,
+    btn_save_direct = ft.Button(
+        content=ft.Row([ft.Icon(ft.Icons.SAVE, size=20), ft.Text("ЗАПИСАТЬ ПРЯМО В ПОСЫЛКУ", weight=ft.FontWeight.BOLD)], alignment=ft.MainAxisAlignment.CENTER),
+        on_click=on_save_direct_click,
         disabled=True,
         style=ft.ButtonStyle(bgcolor="#10B981", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
         height=52,
         expand=True
     )
 
+    btn_save_copy = ft.Button(
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        on_click=on_save_copy_click,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        height=52,
+    )
+
     def start_reconciliation_thread(e):
         if state["is_processing"]:
             return
 
-        real_pos = resolve_shortcut(state["posylka_path"])
-        real_pp = resolve_shortcut(state["pp_path"])
-        real_fil = resolve_shortcut(state["filial_path"])
-
-        if not os.path.exists(real_pos) or not os.path.exists(real_pp) or not os.path.exists(real_fil):
-            notify("Один или несколько файлов не найдены. Проверьте пути к сетевым папкам.", "error")
-            return
-
-        if state.get("last_stats") and state["last_stats"].get("temp_dir"):
-            cleanup_temp_dir(state["last_stats"]["temp_dir"])
-
         state["is_processing"] = True
         btn_reconcile.disabled = True
-        btn_save_excel.disabled = True
+        btn_save_direct.disabled = True
+        btn_save_copy.disabled = True
         progress_bar.visible = True
         progress_bar.value = 0.05
         progress_label.visible = True
@@ -299,6 +335,17 @@ def main(page: ft.Page):
 
         def worker():
             try:
+                real_pos = resolve_shortcut(state["posylka_path"])
+                real_pp = resolve_shortcut(state["pp_path"])
+                real_fil = resolve_shortcut(state["filial_path"])
+
+                if not os.path.exists(real_pos) or not os.path.exists(real_pp) or not os.path.exists(real_fil):
+                    notify("Один или несколько файлов не найдены. Проверьте пути к сетевым папкам.", "error")
+                    return
+
+                if state.get("last_stats") and state["last_stats"].get("temp_dir"):
+                    cleanup_temp_dir(state["last_stats"]["temp_dir"])
+
                 def update_progress(val, text):
                     progress_bar.value = val
                     progress_label.value = text
@@ -356,9 +403,10 @@ def main(page: ft.Page):
                         warnings_column.controls.append(ft.Text(f"• {w}", color=ft.Colors.AMBER_200, size=12))
 
                 results_summary_box.visible = True
-                btn_save_excel.disabled = False
+                btn_save_direct.disabled = False
+                btn_save_copy.disabled = False
 
-                notify(f"Сведение завершено! Заполнено позиций: {total_matched}. Нажмите «Сохранить итоговый Excel».", "success")
+                notify(f"Сведение завершено! Позиций: {total_matched}. Нажмите «ЗАПИСАТЬ ПРЯМО В ПОСЫЛКУ».", "success")
 
             except Exception as ex:
                 notify(f"Ошибка при обработке: {str(ex)}", "error")
@@ -396,7 +444,7 @@ def main(page: ft.Page):
         )
 
     # ==========================================================================
-    # НОВЫЙ РАЗДЕЛ: ОТГРУЗКА КЛИЕНТУ С ФИЛИАЛА (ELEKON -> ПОСЫЛКА р/н + #FFC000)
+    # РАЗДЕЛ: ОТГРУЗКА КЛИЕНТУ С ФИЛИАЛА (ELEKON -> ПРЯМО В ПОСЫЛКУ р/н + #FFC000)
     # ==========================================================================
     txt_rdp_path = ft.TextField(
         label="Путь к Elekon.rdp",
@@ -462,28 +510,32 @@ def main(page: ft.Page):
                 "Проверьте выбранную дату или скопируйте строки из Elekon."
             )
             ship_status_text.color = ft.Colors.AMBER_400
-            btn_apply_shipment.disabled = True
+            btn_apply_shipment_direct.disabled = True
+            btn_apply_shipment_copy.disabled = True
         else:
             ship_status_text.value = (
                 f"Распознано позиций: {len(records)}"
                 + (f" (пропущено за другие даты: {skipped})" if skipped else "")
             )
             ship_status_text.color = ft.Colors.GREEN_400
-            btn_apply_shipment.disabled = False
+            btn_apply_shipment_direct.disabled = False
+            btn_apply_shipment_copy.disabled = False
 
             cols = [
                 ft.DataColumn(ft.Text("Клиент", weight=ft.FontWeight.BOLD, size=12)),
                 ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.BOLD, size=12)),
                 ft.DataColumn(ft.Text("Сч/Н", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.BOLD, size=12)),
                 ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.BOLD, size=12)),
             ]
             rows = []
             for rec in records[:50]:
                 rows.append(
                     ft.DataRow(cells=[
-                        ft.DataCell(ft.Text(rec["client"][:42], size=12)),
+                        ft.DataCell(ft.Text(rec["client"][:40], size=12)),
                         ft.DataCell(ft.Text(rec["ps"], size=12)),
                         ft.DataCell(ft.Text(rec["schn"], size=12)),
+                        ft.DataCell(ft.Text(str(rec["qty"] if rec["qty"] is not None else "—"), size=12)),
                         ft.DataCell(ft.Text(rec["rn_text"], size=12, color=ft.Colors.AMBER_300)),
                     ])
                 )
@@ -508,45 +560,29 @@ def main(page: ft.Page):
         txt_elekon_paste.value = clip_text
         on_parse_elekon()
 
-    async def on_apply_shipment_click(e):
+    def run_shipment_apply(out_path: str = None, is_direct: bool = True):
         if not state["shipment_records"]:
             notify("Сначала вставьте и распознайте строки из Elekon!", "warning")
             return
-        real_pos = resolve_shortcut(state["posylka_path"])
-        if not real_pos or not os.path.exists(real_pos):
-            notify("Не выбран файл Посылки! Укажите путь к Посылке в разделе «Сведение накладных».", "error")
-            return
 
-        date_tag = (txt_ship_date.value or datetime.now().strftime("%d.%m.%Y")).replace("/", ".")
-        default_name = f"Посылка_ОТГРУЗКА_{date_tag}.xlsx"
-        save_dir = settings.get("save_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
-
-        try:
-            chosen_path = await picker_save_shipment.save_file(
-                dialog_title="Сохранить Посылку с номерами р/н",
-                file_name=default_name,
-                initial_directory=save_dir,
-                allowed_extensions=["xlsx"]
-            )
-            if not chosen_path:
-                return
-            out_path = chosen_path if chosen_path.endswith(".xlsx") else chosen_path + ".xlsx"
-        except Exception:
-            os.makedirs(save_dir, exist_ok=True)
-            out_path = os.path.join(save_dir, default_name)
-
-        btn_apply_shipment.disabled = True
-        ship_status_text.value = "Копирование Посылки в локальный буфер и проставление р/н..."
+        btn_apply_shipment_direct.disabled = True
+        btn_apply_shipment_copy.disabled = True
+        ship_status_text.value = "Проставление р/н и закрашивание строк прямо в Посылке..." if is_direct else "Сохранение копии с р/н..."
         ship_status_text.color = ft.Colors.BLUE_300
         page.update()
 
         def ship_worker():
             try:
+                real_pos = resolve_shortcut(state["posylka_path"])
+                if not real_pos or not os.path.exists(real_pos):
+                    raise FileNotFoundError("Не выбран файл Посылки! Укажите путь в разделе «Сведение накладных».")
+
                 res = apply_filial_shipment_to_posylka(
                     real_pos,
                     state["shipment_records"],
-                    out_path,
-                    make_backup=settings.get("backup_results", True)
+                    output_path=out_path if not is_direct else real_pos,
+                    make_backup=settings.get("backup_results", True),
+                    backup_dir=get_local_backup_dir()
                 )
                 nf_controls = []
                 if res["not_found"]:
@@ -590,31 +626,71 @@ def main(page: ft.Page):
                     )
                 )
                 ship_result_box.visible = True
-                ship_status_text.value = f"Готово! Обновлено строк: {res['updated_rows']}. Сохранено: {res['output_path']}"
+                if is_direct:
+                    ship_status_text.value = f"Готово! Обновлено строк прямо в Посылке: {res['updated_rows']}"
+                    notify(f"Отгрузка записана прямо в Посылку! Обновлено строк: {res['updated_rows']}", "success")
+                else:
+                    ship_status_text.value = f"Готово! Обновлено строк: {res['updated_rows']}. Копия: {res['output_path']}"
+                    notify(f"Копия сохранена! Обновлено строк: {res['updated_rows']}", "success")
+                    if os.path.exists(os.path.dirname(res["output_path"])):
+                        subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
                 ship_status_text.color = ft.Colors.GREEN_400
-                notify(f"Отгрузка проставлена! Обновлено строк: {res['updated_rows']}", "success")
-                if os.path.exists(os.path.dirname(res["output_path"])):
-                    subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
             except Exception as ex:
                 ship_status_text.value = f"Ошибка: {ex}"
                 ship_status_text.color = ft.Colors.RED_400
-                notify(f"Ошибка при проставлении отгрузки: {ex}", "error")
+                notify(f"Ошибка: {ex}", "error")
             finally:
-                btn_apply_shipment.disabled = False
+                btn_apply_shipment_direct.disabled = False
+                btn_apply_shipment_copy.disabled = False
                 page.update()
 
         threading.Thread(target=ship_worker, daemon=True).start()
 
-    btn_apply_shipment = ft.Button(
+    def on_apply_shipment_direct_click(e):
+        run_shipment_apply(out_path=None, is_direct=True)
+
+    async def on_apply_shipment_copy_click(e):
+        if not state["shipment_records"]:
+            notify("Сначала вставьте и распознайте строки из Elekon!", "warning")
+            return
+        date_tag = (txt_ship_date.value or datetime.now().strftime("%d.%m.%Y")).replace("/", ".")
+        default_name = f"Посылка_ОТГРУЗКА_{date_tag}.xlsx"
+        save_dir = settings.get("save_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
+
+        try:
+            chosen_path = await picker_save_shipment.save_file(
+                dialog_title="Сохранить копию Посылки с номерами р/н",
+                file_name=default_name,
+                initial_directory=save_dir,
+                allowed_extensions=["xlsx"]
+            )
+            if not chosen_path:
+                return
+            out_path = chosen_path if chosen_path.endswith(".xlsx") else chosen_path + ".xlsx"
+        except Exception:
+            os.makedirs(save_dir, exist_ok=True)
+            out_path = os.path.join(save_dir, default_name)
+
+        run_shipment_apply(out_path=out_path, is_direct=False)
+
+    btn_apply_shipment_direct = ft.Button(
         content=ft.Row(
-            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ В ПОСЫЛКЕ (.XLSX)", weight=ft.FontWeight.BOLD)],
+            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.BOLD)],
             alignment=ft.MainAxisAlignment.CENTER
         ),
-        on_click=on_apply_shipment_click,
+        on_click=on_apply_shipment_direct_click,
         disabled=True,
         style=ft.ButtonStyle(bgcolor="#F59E0B", color=ft.Colors.BLACK, shape=ft.RoundedRectangleBorder(radius=10)),
         height=52,
         expand=True
+    )
+
+    btn_apply_shipment_copy = ft.Button(
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        on_click=on_apply_shipment_copy_click,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        height=52,
     )
 
     view_filial_shipment = ft.Column(
@@ -623,7 +699,7 @@ def main(page: ft.Page):
         controls=[
             ft.Text("Отгрузка клиенту с филиала", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
             ft.Text(
-                "Проставляет «р/н № от ДД.ММ.ГГг» из Elekon в Посылку и закрашивает отгруженные строки в оранжевый (#FFC000) без блокировки сетевого файла",
+                "Проставляет «р/н № от ДД.ММ.ГГг» из Elekon прямо в вашу Посылку (строго в блок «филиал» с проверкой количества и даты) и закрашивает строки оранжевым (#FFC000)",
                 size=14,
                 color=ft.Colors.WHITE_54
             ),
@@ -736,7 +812,7 @@ def main(page: ft.Page):
                     ]
                 )
             ),
-            ft.Row([btn_apply_shipment]),
+            ft.Row([btn_apply_shipment_direct, btn_apply_shipment_copy], spacing=12),
             ship_result_box,
         ]
     )
@@ -787,15 +863,17 @@ def main(page: ft.Page):
             )
         ]
 
-    refresh_file_cards()
+    # Быстрая первичная отрисовка карточек БЕЗ сетевых вызовов (исправляет белый экран!)
+    refresh_file_cards(check_network=False)
+
     view_reconcile = ft.Column(
         scroll=ft.ScrollMode.AUTO,
         spacing=20,
         controls=[
             ft.Text("Сведение накладных", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text("Программа копирует сетевые файлы в локальный буфер (не отбирая «первую руку» у сотрудников) и выгружает готовый Excel-файл", size=14, color=ft.Colors.WHITE_54),
+            ft.Text("Сводки читаются через локальный буфер (не отнимая «первую руку»), а результат записывается прямо в вашу Посылку", size=14, color=ft.Colors.WHITE_54),
             file_cards_container,
-            ft.Row([btn_reconcile, btn_save_excel], spacing=15),
+            ft.Row([btn_reconcile, btn_save_direct, btn_save_copy], spacing=12),
             progress_label,
             progress_bar,
             results_summary_box
@@ -941,7 +1019,7 @@ def main(page: ft.Page):
                                 controls=[
                                     ft.Text(f"{item.get('timestamp')} — {item.get('posylka')}", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.WHITE),
                                     ft.Text(f"Совпадений: {item.get('matched')} из {item.get('total_rows')} | Предупреждений: {item.get('warnings_count')}", size=12, color=ft.Colors.GREEN_400),
-                                    ft.Text(f"Сохранено: {out_p}", size=11, color=ft.Colors.WHITE_54)
+                                    ft.Text(f"Файл: {out_p}", size=11, color=ft.Colors.WHITE_54)
                                 ]
                             ),
                             ft.Button(
@@ -964,9 +1042,9 @@ def main(page: ft.Page):
         ]
     )
 
-    txt_save_dir = ft.TextField(label="Папка по умолчанию для сохранения итоговых Excel", value=settings.get("save_dir", ""), expand=True)
+    txt_save_dir = ft.TextField(label="Локальная папка для резервных копий (Backups) и копий", value=settings.get("save_dir", ""), expand=True)
     sw_autoload = ft.Switch(label="Автоматически подставлять последние файлы при запуске", value=settings.get("auto_load_files", True))
-    sw_backup = ft.Switch(label="Создавать резервную копию (Backup) при перезаписи файла", value=settings.get("backup_results", True))
+    sw_backup = ft.Switch(label="Создавать локальную резервную копию (Backup) перед прямой записью в Посылку", value=settings.get("backup_results", True))
 
     def on_save_settings_click(e):
         settings["save_dir"] = txt_save_dir.value
@@ -1018,13 +1096,12 @@ def main(page: ft.Page):
                     spacing=10,
                     controls=[
                         ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_400),
-                        ft.Text("Версия: 2.5 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
+                        ft.Text("Версия: 2.6 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
                         ft.Divider(color="#334155"),
                         ft.Text(
-                            "Программа копирует сетевые таблицы во временный локальный буфер (не блокируя сетевые оригиналы и не отбирая «первую руку» у коллег), "
-                            "находит нижнюю незаполненную посылку (оба блока: Печатные платы и Филиал Электроконнект), "
-                            "заполняет «Фирма», «Счет пп», «По счету», «ОТК» и «Доставка» (ДМ, СДЭК, К, Самовывоз), "
-                            "а также позволяет разносить номера р/н из Elekon ('Отгрузка клиенту с филиала') с оранжевой заливкой.",
+                            "Сводки читаются через локальный буфер (не отбирая «первую руку» у сотрудников). "
+                            "Сведение накладных и отгрузка с филиала (Elekon) записываются напрямую в файл Посылки "
+                            "с автоматической локальной страховкой (Backup).",
                             size=14,
                             color=ft.Colors.WHITE_70
                         )
@@ -1033,9 +1110,6 @@ def main(page: ft.Page):
             )
         ]
     )
-
-    refresh_dashboard()
-    refresh_history()
 
     pages = [
         dashboard_cards,
@@ -1090,6 +1164,18 @@ def main(page: ft.Page):
             ]
         )
     )
+
+    # Фоновая проверка сетевых файлов и загрузка истории после мгновенной отрисовки окна
+    def initial_background_load():
+        try:
+            refresh_file_cards(check_network=True)
+            refresh_dashboard()
+            refresh_history()
+            page.update()
+        except Exception:
+            pass
+
+    threading.Thread(target=initial_background_load, daemon=True).start()
 
 
 ft.run(main)
