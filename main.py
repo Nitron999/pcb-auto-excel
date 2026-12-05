@@ -2,26 +2,13 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 import flet as ft
-import pandas as pd
 
 from core.storage import load_settings, save_settings, load_history, add_history_record
 from core.validator import get_file_info
-from core.reconciler import run_reconciliation, resolve_shortcut, copy_to_local_temp, cleanup_temp_dir
-from core.excel_exporter import export_to_excel
-from core.filial_shipment import (
-    launch_elekon_rdp,
-    read_windows_clipboard,
-    copy_to_windows_clipboard,
-    parse_elekon_table,
-    apply_filial_shipment_to_posylka,
-)
-from core.pp_shipment import (
-    parse_1c_universal_report,
-    apply_pp_shipment_to_posylka,
-)
 
 
 def main(page: ft.Page):
@@ -56,6 +43,7 @@ def main(page: ft.Page):
 
     def on_window_close(e):
         if state.get("last_stats") and state["last_stats"].get("temp_dir"):
+            from core.reconciler import cleanup_temp_dir
             cleanup_temp_dir(state["last_stats"]["temp_dir"])
 
     page.on_close = on_window_close
@@ -75,6 +63,11 @@ def main(page: ft.Page):
         page.overlay.append(snack)
         snack.open = True
         page.update()
+
+    def copy_clip_and_notify(text: str, msg: str):
+        from core.filial_shipment import copy_to_windows_clipboard
+        copy_to_windows_clipboard(text)
+        notify(msg, "info")
 
     async def pick_posylka_click(e):
         files = await picker_posylka.pick_files(allowed_extensions=["xlsx", "xls", "lnk"])
@@ -124,6 +117,7 @@ def main(page: ft.Page):
         if state["result_df"] is None:
             notify("Сначала выполните сведение посылки!", "warning")
             return
+        from core.reconciler import resolve_shortcut
         real_pos = resolve_shortcut(state["posylka_path"])
         if not real_pos or not os.path.exists(real_pos):
             notify("Файл Посылки не найден! Проверьте путь.", "error")
@@ -172,6 +166,7 @@ def main(page: ft.Page):
     def build_file_card(title: str, subtitle: str, state_key: str, on_browse_click, check_network: bool = True):
         raw_path = state[state_key]
         if check_network and raw_path:
+            from core.reconciler import resolve_shortcut
             resolved = resolve_shortcut(raw_path)
             info = get_file_info(resolved)
             status_color = ft.Colors.GREEN_400 if info["exists"] else ft.Colors.RED_400
@@ -287,6 +282,7 @@ def main(page: ft.Page):
 
     def perform_save(out_path: str, is_direct: bool = True):
         try:
+            from core.excel_exporter import export_to_excel
             saved_file = export_to_excel(
                 state["result_df"],
                 out_path,
@@ -346,13 +342,15 @@ def main(page: ft.Page):
         progress_bar.visible = True
         progress_bar.value = 0.05
         progress_label.visible = True
-        progress_label.value = "Копирование сетевых файлов в локальный буфер..."
+        progress_label.value = "Загрузка движка и копирование сетевых файлов..."
         results_summary_box.visible = False
         warnings_column.controls.clear()
         page.update()
 
         def worker():
             try:
+                from core.reconciler import run_reconciliation, resolve_shortcut, cleanup_temp_dir
+
                 real_pos = resolve_shortcut(state["posylka_path"])
                 real_pp = resolve_shortcut(state["pp_path"])
                 real_fil = resolve_shortcut(state["filial_path"])
@@ -502,6 +500,7 @@ def main(page: ft.Page):
 
     def on_launch_rdp(e):
         try:
+            from core.filial_shipment import launch_elekon_rdp
             launch_elekon_rdp(txt_rdp_path.value)
             notify("Elekon.rdp запущен. Логин: mskm2 | Пароль: 1232", "info")
         except Exception as ex:
@@ -513,6 +512,7 @@ def main(page: ft.Page):
         page.update()
 
     def on_parse_elekon(e=None):
+        from core.filial_shipment import parse_elekon_table
         raw = txt_elekon_paste.value or ""
         records, skipped = parse_elekon_table(
             raw,
@@ -571,6 +571,7 @@ def main(page: ft.Page):
         page.update()
 
     def on_paste_clipboard(e):
+        from core.filial_shipment import read_windows_clipboard
         clip_text = read_windows_clipboard()
         if not clip_text.strip():
             notify("Буфер обмена пуст. Скопируйте строки в Elekon (Ctrl+C).", "warning")
@@ -591,6 +592,9 @@ def main(page: ft.Page):
 
         def ship_worker():
             try:
+                from core.reconciler import resolve_shortcut
+                from core.filial_shipment import apply_filial_shipment_to_posylka
+
                 real_pos = resolve_shortcut(state["posylka_path"])
                 if not real_pos or not os.path.exists(real_pos):
                     raise FileNotFoundError("Не выбран файл Посылки! Укажите путь в разделе «Сведение накладных».")
@@ -754,13 +758,13 @@ def main(page: ft.Page):
                                 ft.Text("Доступ: логин mskm2 | пароль 1232", size=13, color=ft.Colors.AMBER_300),
                                 ft.Button(
                                     content=ft.Text("Копировать логин"),
-                                    on_click=lambda _: (copy_to_windows_clipboard("mskm2"), notify("Логин mskm2 скопирован", "info")),
+                                    on_click=lambda _: copy_clip_and_notify("mskm2", "Логин mskm2 скопирован"),
                                     style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
                                     height=34
                                 ),
                                 ft.Button(
                                     content=ft.Text("Копировать пароль"),
-                                    on_click=lambda _: (copy_to_windows_clipboard("1232"), notify("Пароль 1232 скопирован", "info")),
+                                    on_click=lambda _: copy_clip_and_notify("1232", "Пароль 1232 скопирован"),
                                     style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
                                     height=34
                                 ),
@@ -836,7 +840,7 @@ def main(page: ft.Page):
     )
 
     # ==========================================================================
-    # НОВЫЙ РАЗДЕЛ: ОТГРУЗКА ПЕЧАТНЫХ ПЛАТ ИЗ 1С -> ПОСЫЛКА р/н + #FF99CC
+    # РАЗДЕЛ: ОТГРУЗКА ПЕЧАТНЫХ ПЛАТ ИЗ 1С -> ПОСЫЛКА р/н + #FF99CC
     # ==========================================================================
     txt_pp_1c_path = ft.TextField(
         label="Excel-файл выгрузки из 1С (Универсальный отчет: Реализация → Товары)",
@@ -883,6 +887,7 @@ def main(page: ft.Page):
 
         def parse_worker():
             try:
+                from core.pp_shipment import parse_1c_universal_report
                 records, skipped_date, skipped_other = parse_1c_universal_report(
                     file_p,
                     filter_date=txt_pp_ship_date.value,
@@ -914,7 +919,6 @@ def main(page: ft.Page):
                         ft.DataColumn(ft.Text("Номенклатура", weight=ft.FontWeight.BOLD, size=12)),
                     ]
                     rows = []
-                    # Показываем последние 50 (самые свежие) для наглядности
                     for rec in list(reversed(records))[:50]:
                         rows.append(
                             ft.DataRow(cells=[
@@ -958,6 +962,9 @@ def main(page: ft.Page):
 
         def pp_worker():
             try:
+                from core.reconciler import resolve_shortcut
+                from core.pp_shipment import apply_pp_shipment_to_posylka
+
                 real_pos = resolve_shortcut(state["posylka_path"])
                 if not real_pos or not os.path.exists(real_pos):
                     raise FileNotFoundError("Не выбран файл Посылки! Укажите путь в разделе «Сведение накладных».")
@@ -1228,6 +1235,9 @@ def main(page: ft.Page):
     preview_info_label = ft.Text("Отображается до 100 строк для быстрого просмотра", size=12, color=ft.Colors.WHITE_54)
 
     def read_excel_via_local_copy(net_path):
+        import pandas as pd
+        from core.reconciler import resolve_shortcut, copy_to_local_temp
+
         resolved = resolve_shortcut(net_path)
         if not resolved or not os.path.exists(resolved):
             return None
@@ -1428,7 +1438,7 @@ def main(page: ft.Page):
                     spacing=10,
                     controls=[
                         ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_400),
-                        ft.Text("Версия: 2.7 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
+                        ft.Text("Версия: 2.8 Commercial Edition (Windows 10 / 11)", size=14, color=ft.Colors.WHITE_70),
                         ft.Divider(color="#334155"),
                         ft.Text(
                             "Сводки читаются через локальный буфер (не отбирая «первую руку» у сотрудников). "
@@ -1498,9 +1508,11 @@ def main(page: ft.Page):
             ]
         )
     )
+    page.update()
 
     def initial_background_load():
         try:
+            time.sleep(0.6)
             refresh_file_cards(check_network=True)
             refresh_dashboard()
             refresh_history()
