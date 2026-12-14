@@ -12,7 +12,7 @@ from core.validator import get_file_info
 
 
 async def main(page: ft.Page):
-    # Настройка окна: собственная тёмная шапка с рабочими кнопками Свернуть / На весь экран / Закрыть
+    # Собственная тёмная шапка с рабочими кнопками Свернуть / На весь экран / Закрыть
     page.title = "PCB Auto Excel — Система сведения накладных"
     page.theme_mode = ft.ThemeMode.DARK
     page.theme = ft.Theme(font_family="Segoe UI")
@@ -57,7 +57,6 @@ async def main(page: ft.Page):
             bgcolor=bg,
             color=fg,
             shape=ft.RoundedRectangleBorder(radius=radius),
-            elevation=0,
         )
 
     def make_page_header(title: str, subtitle: str, icon, grad_colors: list):
@@ -123,20 +122,29 @@ async def main(page: ft.Page):
     # ==========================================================================
     # КНОПКИ УПРАВЛЕНИЯ ОКНОМ (СВЕРНУТЬ / РАЗВЕРНУТЬ / ЗАКРЫТЬ)
     # ==========================================================================
-    max_icon = ft.Icon(ft.Icons.CROP_SQUARE_ROUNDED, size=16, color="#CBD5E1")
-
     def on_win_minimize(e):
         page.window.minimized = True
         page.update()
 
     def on_win_maximize(e):
         page.window.maximized = not page.window.maximized
-        max_icon.name = ft.Icons.FILTER_NONE_ROUNDED if page.window.maximized else ft.Icons.CROP_SQUARE_ROUNDED
+        btn_maximize.icon = ft.Icons.FILTER_NONE_ROUNDED if page.window.maximized else ft.Icons.CROP_SQUARE_ROUNDED
         page.update()
 
     async def on_win_close(e):
         on_window_close(e)
-        await page.window.close()
+        res = page.window.close()
+        if asyncio.iscoroutine(res):
+            await res
+
+    btn_maximize = ft.IconButton(
+        icon=ft.Icons.CROP_SQUARE_ROUNDED,
+        icon_size=16,
+        icon_color="#CBD5E1",
+        tooltip="На весь экран / Восстановить",
+        on_click=on_win_maximize,
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+    )
 
     title_section_label = ft.Text("Сведение накладных", size=12, color="#94A3B8", weight=ft.FontWeight.W_500)
 
@@ -184,22 +192,14 @@ async def main(page: ft.Page):
                             on_click=on_win_minimize,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
                         ),
-                        ft.IconButton(
-                            content=max_icon,
-                            tooltip="На весь экран / Восстановить",
-                            on_click=on_win_maximize,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
-                        ),
+                        btn_maximize,
                         ft.IconButton(
                             icon=ft.Icons.CLOSE_ROUNDED,
                             icon_size=17,
                             icon_color="#F87171",
                             tooltip="Закрыть",
                             on_click=on_win_close,
-                            style=ft.ButtonStyle(
-                                shape=ft.RoundedRectangleBorder(radius=6),
-                                overlay_color="#450A0A",
-                            ),
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
                         ),
                     ]
                 )
@@ -664,7 +664,7 @@ async def main(page: ft.Page):
         focused_border_color="#F59E0B",
         border_radius=10,
     )
-    sw_filter_by_date = ft.Switch(label="Брать только строки за выбранную дату", value=True, active_color="#F59E0B")
+    sw_filter_by_date = ft.Switch(label="Брать только строки за выбранную дату", value=True)
 
     txt_elekon_paste = ft.TextField(
         label="Вставьте сюда скопированные строки из Elekon (Склады → Отгрузка клиенту из филиала → Ctrl+C)",
@@ -1059,7 +1059,7 @@ async def main(page: ft.Page):
         focused_border_color="#EC4899",
         border_radius=10,
     )
-    sw_pp_filter_date = ft.Switch(label="Брать только выбранную дату (если выкл — за весь период файла)", value=False, active_color="#EC4899")
+    sw_pp_filter_date = ft.Switch(label="Брать только выбранную дату (если выкл — за весь период файла)", value=False)
 
     pp_ship_status_text = ft.Text("Выберите Excel-файл из 1С (Универсальный отчет) и нажмите «Просчитать файл»...", size=13, color="#CBD5E1")
     pp_ship_preview_container = ft.Column(spacing=6)
@@ -1599,8 +1599,8 @@ async def main(page: ft.Page):
     )
 
     txt_save_dir = ft.TextField(label="Локальная папка для резервных копий (Backups) и копий", value=settings.get("save_dir", ""), expand=True, bgcolor="#090F1E", border_radius=10)
-    sw_autoload = ft.Switch(label="Автоматически подставлять последние файлы при запуске", value=settings.get("auto_load_files", True), active_color="#A855F7")
-    sw_backup = ft.Switch(label="Создавать локальную резервную копию (Backup) перед прямой записью в Посылку", value=settings.get("backup_results", True), active_color="#A855F7")
+    sw_autoload = ft.Switch(label="Автоматически подставлять последние файлы при запуске", value=settings.get("auto_load_files", True))
+    sw_backup = ft.Switch(label="Создавать локальную резервную копию (Backup) перед прямой записью в Посылку", value=settings.get("backup_results", True))
 
     def on_save_settings_click(e):
         settings["save_dir"] = txt_save_dir.value
@@ -1693,7 +1693,6 @@ async def main(page: ft.Page):
     # ==========================================================================
     # ЯРКАЯ СТИЛЬНАЯ ЛЕВАЯ ПАНЕЛЬ (САЙДБАР)
     # ==========================================================================
-    # (idx, label, icon_off, icon_on, accent_hex, tint_bg_hex)
     nav_items_spec = [
         ("РАБОТА С ПОСЫЛКОЙ", [
             (0, "Главная", ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD_ROUNDED, "#38BDF8", "#0C2D48"),
@@ -1814,7 +1813,7 @@ async def main(page: ft.Page):
             expand=True,
             spacing=14,
             controls=[
-                # Яркая бренд-карточка вверху сайдбара
+                # Бренд-карточка вверху сайдбара
                 ft.Container(
                     bgcolor="#111C33",
                     border_radius=14,
@@ -1871,7 +1870,6 @@ async def main(page: ft.Page):
         )
     )
 
-    # Тонкая цветная градиентная полоска под шапкой для акцента
     accent_strip = ft.Container(
         height=2,
         gradient=ft.LinearGradient(
