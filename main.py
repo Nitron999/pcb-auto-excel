@@ -12,16 +12,22 @@ from core.validator import get_file_info
 
 
 async def main(page: ft.Page):
-    # Мгновенно задаём тёмный фон окна и заголовок, чтобы не ловить белый экран на старте
+    # Настройка окна: собственная тёмная шапка с рабочими кнопками Свернуть / На весь экран / Закрыть
     page.title = "PCB Auto Excel — Система сведения накладных"
     page.theme_mode = ft.ThemeMode.DARK
-    page.bgcolor = "#0F172A"
-    page.window.bgcolor = "#0F172A"
-    page.window.width = 1320
-    page.window.height = 840
+    page.theme = ft.Theme(font_family="Segoe UI")
+    page.bgcolor = "#0B1120"
+    page.padding = 0
+
+    page.window.title_bar_hidden = True
+    page.window.title_bar_buttons_hidden = True
+    page.window.minimizable = True
+    page.window.maximizable = True
+    page.window.resizable = True
+    page.window.width = 1340
+    page.window.height = 850
     page.window.min_width = 1040
     page.window.min_height = 680
-    page.padding = 0
 
     settings = load_settings()
 
@@ -40,9 +46,47 @@ async def main(page: ft.Page):
         "active_nav": 1,
     }
 
-    # Единый FilePicker вместо 9 отдельных — снимает нагрузку и подвисания при старте окна
     file_picker = ft.FilePicker()
     page.services.append(file_picker)
+
+    # ==========================================================================
+    # ВСПОМОГАТЕЛЬНЫЕ СТИЛИ И ХЕЛПЕРЫ ОФОРМЛЕНИЯ
+    # ==========================================================================
+    def btn_style(bg: str, fg=ft.Colors.WHITE, radius: int = 10):
+        return ft.ButtonStyle(
+            bgcolor=bg,
+            color=fg,
+            shape=ft.RoundedRectangleBorder(radius=radius),
+            elevation=0,
+        )
+
+    def make_page_header(title: str, subtitle: str, icon, grad_colors: list):
+        return ft.Row(
+            spacing=16,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Container(
+                    width=50,
+                    height=50,
+                    border_radius=14,
+                    gradient=ft.LinearGradient(
+                        begin=ft.Alignment(-1, -1),
+                        end=ft.Alignment(1, 1),
+                        colors=grad_colors,
+                    ),
+                    alignment=ft.Alignment(0, 0),
+                    content=ft.Icon(icon, color=ft.Colors.WHITE, size=26),
+                ),
+                ft.Column(
+                    spacing=3,
+                    expand=True,
+                    controls=[
+                        ft.Text(title, size=24, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
+                        ft.Text(subtitle, size=13, color="#94A3B8"),
+                    ]
+                ),
+            ]
+        )
 
     def get_local_backup_dir():
         base_dir = settings.get("save_dir") or os.path.join(os.path.expanduser("~"), "Desktop")
@@ -76,6 +120,96 @@ async def main(page: ft.Page):
         copy_to_windows_clipboard(text)
         notify(msg, "info")
 
+    # ==========================================================================
+    # КНОПКИ УПРАВЛЕНИЯ ОКНОМ (СВЕРНУТЬ / РАЗВЕРНУТЬ / ЗАКРЫТЬ)
+    # ==========================================================================
+    max_icon = ft.Icon(ft.Icons.CROP_SQUARE_ROUNDED, size=16, color="#CBD5E1")
+
+    def on_win_minimize(e):
+        page.window.minimized = True
+        page.update()
+
+    def on_win_maximize(e):
+        page.window.maximized = not page.window.maximized
+        max_icon.name = ft.Icons.FILTER_NONE_ROUNDED if page.window.maximized else ft.Icons.CROP_SQUARE_ROUNDED
+        page.update()
+
+    async def on_win_close(e):
+        on_window_close(e)
+        await page.window.close()
+
+    title_section_label = ft.Text("Сведение накладных", size=12, color="#94A3B8", weight=ft.FontWeight.W_500)
+
+    top_bar = ft.Container(
+        height=42,
+        bgcolor="#070B14",
+        border=ft.Border(bottom=ft.BorderSide(1, "#1E293B")),
+        padding=ft.Padding.only(left=14, right=6),
+        content=ft.Row(
+            spacing=0,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.WindowDragArea(
+                    expand=True,
+                    content=ft.Row(
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Container(
+                                width=22,
+                                height=22,
+                                border_radius=6,
+                                gradient=ft.LinearGradient(
+                                    begin=ft.Alignment(-1, -1),
+                                    end=ft.Alignment(1, 1),
+                                    colors=["#3B82F6", "#8B5CF6"],
+                                ),
+                                alignment=ft.Alignment(0, 0),
+                                content=ft.Icon(ft.Icons.MEMORY, size=13, color=ft.Colors.WHITE),
+                            ),
+                            ft.Text("PCB Auto Excel", size=13, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
+                            ft.Text("•", size=12, color="#475569"),
+                            title_section_label,
+                        ]
+                    )
+                ),
+                ft.Row(
+                    spacing=2,
+                    controls=[
+                        ft.IconButton(
+                            icon=ft.Icons.REMOVE_ROUNDED,
+                            icon_size=17,
+                            icon_color="#CBD5E1",
+                            tooltip="Свернуть",
+                            on_click=on_win_minimize,
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+                        ),
+                        ft.IconButton(
+                            content=max_icon,
+                            tooltip="На весь экран / Восстановить",
+                            on_click=on_win_maximize,
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+                        ),
+                        ft.IconButton(
+                            icon=ft.Icons.CLOSE_ROUNDED,
+                            icon_size=17,
+                            icon_color="#F87171",
+                            tooltip="Закрыть",
+                            on_click=on_win_close,
+                            style=ft.ButtonStyle(
+                                shape=ft.RoundedRectangleBorder(radius=6),
+                                overlay_color="#450A0A",
+                            ),
+                        ),
+                    ]
+                )
+            ]
+        )
+    )
+
+    # ==========================================================================
+    # ВЫБОР ФАЙЛОВ
+    # ==========================================================================
     async def pick_posylka_click(e):
         files = await file_picker.pick_files(allowed_extensions=["xlsx", "xls", "lnk"])
         if files:
@@ -156,48 +290,48 @@ async def main(page: ft.Page):
 
     file_cards_container = ft.Column(spacing=14)
 
-    def build_file_card(num_tag: str, title: str, subtitle: str, state_key: str, on_browse_click, info_override=None):
+    def build_file_card(num_tag: str, title: str, subtitle: str, state_key: str, on_browse_click, badge_colors: list, info_override=None):
         raw_path = state[state_key]
         if info_override is not None:
             info = info_override
             if info["exists"]:
                 status_color = "#34D399"
                 status_bg = "#064E3B"
-                status_icon = ft.Icons.CHECK_CIRCLE
+                status_icon = ft.Icons.CHECK_CIRCLE_ROUNDED
             else:
                 status_color = "#F87171"
                 status_bg = "#450A0A"
-                status_icon = ft.Icons.ERROR_OUTLINE
+                status_icon = ft.Icons.ERROR_OUTLINE_ROUNDED
         elif raw_path:
             info = {"exists": False, "status": "Проверка сети...", "name": os.path.basename(raw_path), "date": "..."}
             status_color = "#60A5FA"
             status_bg = "#172554"
-            status_icon = ft.Icons.HOURGLASS_TOP
+            status_icon = ft.Icons.HOURGLASS_TOP_ROUNDED
         else:
             info = {"exists": False, "status": "Не выбран", "name": "—", "date": "—"}
             status_color = "#F87171"
             status_bg = "#450A0A"
-            status_icon = ft.Icons.ERROR_OUTLINE
+            status_icon = ft.Icons.ERROR_OUTLINE_ROUNDED
 
         path_input = ft.TextField(
             value=raw_path,
             hint_text=r"Вставьте сетевой путь \\Fs01\... или выберите файл",
             expand=True,
             text_size=13,
-            bgcolor="#0B1120",
-            border_color="#334155",
-            focused_border_color="#3B82F6",
-            border_radius=8,
-            content_padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+            bgcolor="#090F1E",
+            border_color="#26354D",
+            focused_border_color=badge_colors[0],
+            border_radius=10,
+            content_padding=ft.Padding.symmetric(horizontal=14, vertical=10),
             on_submit=lambda e: update_file_path(state_key, e.control.value),
             on_blur=lambda e: update_file_path(state_key, e.control.value)
         )
 
         return ft.Container(
-            bgcolor="#162032",
-            border_radius=14,
+            bgcolor="#131C31",
+            border_radius=16,
             padding=18,
-            border=ft.Border.all(1, "#263449"),
+            border=ft.Border.all(1, "#22314A"),
             content=ft.Column(
                 spacing=12,
                 controls=[
@@ -208,17 +342,21 @@ async def main(page: ft.Page):
                                 spacing=12,
                                 controls=[
                                     ft.Container(
-                                        width=34,
-                                        height=34,
-                                        border_radius=9,
-                                        bgcolor="#1E3A8A",
+                                        width=36,
+                                        height=36,
+                                        border_radius=10,
+                                        gradient=ft.LinearGradient(
+                                            begin=ft.Alignment(-1, -1),
+                                            end=ft.Alignment(1, 1),
+                                            colors=badge_colors,
+                                        ),
                                         alignment=ft.Alignment(0, 0),
-                                        content=ft.Text(num_tag, size=13, weight=ft.FontWeight.BOLD, color="#93C5FD"),
+                                        content=ft.Text(num_tag, size=13, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
                                     ),
                                     ft.Column(
                                         spacing=2,
                                         controls=[
-                                            ft.Text(title, size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                                            ft.Text(title, size=15, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
                                             ft.Text(subtitle, size=12, color="#94A3B8"),
                                         ]
                                     ),
@@ -243,13 +381,13 @@ async def main(page: ft.Page):
                         controls=[
                             path_input,
                             ft.Button(
-                                content=ft.Row([ft.Icon(ft.Icons.FOLDER_OPEN, size=17), ft.Text("Обзор")], spacing=6),
+                                content=ft.Row([ft.Icon(ft.Icons.FOLDER_OPEN_ROUNDED, size=17), ft.Text("Обзор", weight=ft.FontWeight.W_600)], spacing=6),
                                 on_click=on_browse_click,
-                                style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=8)),
+                                style=btn_style("#2563EB"),
                                 height=42
                             ),
                             ft.IconButton(
-                                icon=ft.Icons.CLEAR,
+                                icon=ft.Icons.CLOSE_ROUNDED,
                                 tooltip="Очистить путь",
                                 icon_color="#F87171",
                                 on_click=lambda _: update_file_path(state_key, "")
@@ -281,9 +419,9 @@ async def main(page: ft.Page):
     def refresh_file_cards(infos_map=None):
         infos = infos_map or {}
         file_cards_container.controls = [
-            build_file_card("01", "Накладная (Посылка)", "Запись идёт напрямую в этот файл (перед записью закройте его в Excel)", "posylka_path", pick_posylka_click, info_override=infos.get("posylka_path")),
-            build_file_card("02", "Сводка ПП (Голова)", "Только чтение через локальную копию (первая рука не отнимается)", "pp_path", pick_pp_click, info_override=infos.get("pp_path")),
-            build_file_card("03", "Сводка Филиала", "Только чтение через локальную копию (первая рука не отнимается)", "filial_path", pick_filial_click, info_override=infos.get("filial_path")),
+            build_file_card("01", "Накладная (Посылка)", "Запись идёт напрямую в этот файл (перед записью закройте его в Excel)", "posylka_path", pick_posylka_click, ["#3B82F6", "#6366F1"], info_override=infos.get("posylka_path")),
+            build_file_card("02", "Сводка ПП (Голова)", "Только чтение через локальную копию (первая рука не отнимается)", "pp_path", pick_pp_click, ["#EC4899", "#A855F7"], info_override=infos.get("pp_path")),
+            build_file_card("03", "Сводка Филиала", "Только чтение через локальную копию (первая рука не отнимается)", "filial_path", pick_filial_click, ["#F59E0B", "#EA580C"], info_override=infos.get("filial_path")),
         ]
 
     async def refresh_file_cards_async():
@@ -307,7 +445,7 @@ async def main(page: ft.Page):
         page.update()
         page.run_task(refresh_file_cards_async)
 
-    progress_bar = ft.ProgressBar(value=0, color="#3B82F6", bgcolor="#1E293B", visible=False)
+    progress_bar = ft.ProgressBar(value=0, color="#38BDF8", bgcolor="#1E293B", visible=False)
     progress_label = ft.Text("", size=13, color="#93C5FD", visible=False)
 
     results_summary_box = ft.Container(visible=False)
@@ -348,19 +486,19 @@ async def main(page: ft.Page):
             notify(f"Ошибка при записи Excel: {str(ex)}", "error")
 
     btn_save_direct = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.SAVE, size=20), ft.Text("ЗАПИСАТЬ ПРЯМО В ПОСЫЛКУ", weight=ft.FontWeight.BOLD)], alignment=ft.MainAxisAlignment.CENTER),
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_ROUNDED, size=20), ft.Text("ЗАПИСАТЬ ПРЯМО В ПОСЫЛКУ", weight=ft.FontWeight.W_700)], alignment=ft.MainAxisAlignment.CENTER),
         on_click=on_save_direct_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#10B981", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#10B981", radius=12),
         height=52,
         expand=True
     )
 
     btn_save_copy = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS_ROUNDED, size=18), ft.Text("Сохранить копию...", weight=ft.FontWeight.W_600)], alignment=ft.MainAxisAlignment.CENTER),
         on_click=on_save_copy_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#26354D", radius=12),
         height=52,
     )
 
@@ -412,33 +550,33 @@ async def main(page: ft.Page):
 
                 total_matched = stats["matched_head"] + stats["matched_filial"]
                 results_summary_box.content = ft.Container(
-                    bgcolor="#162032",
-                    border_radius=14,
+                    bgcolor="#131C31",
+                    border_radius=16,
                     padding=20,
-                    border=ft.Border.all(1, "#263449"),
+                    border=ft.Border.all(1, "#22314A"),
                     content=ft.Column(
                         spacing=15,
                         controls=[
                             ft.Row(
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 controls=[
-                                    ft.Text("Отчёт о сведении последней посылки", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                                    ft.Text("Отчёт о сведении последней посылки", size=17, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
                                     ft.Container(
-                                        bgcolor="#065F46",
-                                        padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-                                        border_radius=8,
-                                        content=ft.Text("ВЫПОЛНЕНО", color="#34D399", weight=ft.FontWeight.BOLD, size=12)
+                                        bgcolor="#064E3B",
+                                        padding=ft.Padding.symmetric(horizontal=12, vertical=5),
+                                        border_radius=20,
+                                        content=ft.Text("ВЫПОЛНЕНО", color="#34D399", weight=ft.FontWeight.W_700, size=11)
                                     )
                                 ]
                             ),
                             ft.Row(
-                                spacing=14,
+                                spacing=12,
                                 controls=[
-                                    stat_mini_card("Всего строк", str(stats["total_rows"]), ft.Colors.BLUE_400),
-                                    stat_mini_card("Печатные платы", str(stats["matched_head"]), ft.Colors.GREEN_400),
-                                    stat_mini_card("Филиал", str(stats["matched_filial"]), ft.Colors.CYAN_400),
-                                    stat_mini_card("Не найдено", str(stats["not_found"]), ft.Colors.RED_400),
-                                    stat_mini_card("Дубликаты", str(stats["duplicates_in_summaries"]), ft.Colors.AMBER_400),
+                                    stat_mini_card("Всего строк", str(stats["total_rows"]), "#60A5FA"),
+                                    stat_mini_card("Печатные платы", str(stats["matched_head"]), "#F472B6"),
+                                    stat_mini_card("Филиал", str(stats["matched_filial"]), "#FBBF24"),
+                                    stat_mini_card("Не найдено", str(stats["not_found"]), "#F87171"),
+                                    stat_mini_card("Дубликаты", str(stats["duplicates_in_summaries"]), "#A78BFA"),
                                 ]
                             ),
                             warnings_column
@@ -447,9 +585,9 @@ async def main(page: ft.Page):
                 )
 
                 if stats["warnings"]:
-                    warnings_column.controls.append(ft.Text("Предупреждения и расхождения:", weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400, size=13))
+                    warnings_column.controls.append(ft.Text("Предупреждения и расхождения:", weight=ft.FontWeight.W_600, color="#FBBF24", size=13))
                     for w in stats["warnings"]:
-                        warnings_column.controls.append(ft.Text(f"• {w}", color=ft.Colors.AMBER_200, size=12))
+                        warnings_column.controls.append(ft.Text(f"• {w}", color="#FDE68A", size=12))
 
                 results_summary_box.visible = True
                 btn_save_direct.disabled = False
@@ -469,25 +607,30 @@ async def main(page: ft.Page):
         threading.Thread(target=worker, daemon=True).start()
 
     btn_reconcile = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.PLAY_ARROW, size=22), ft.Text("СВЕСТИ ПОСЛЕДНЮЮ ПОСЫЛКУ", weight=ft.FontWeight.BOLD)], alignment=ft.MainAxisAlignment.CENTER),
+        content=ft.Row([ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, size=22), ft.Text("СВЕСТИ ПОСЛЕДНЮЮ ПОСЫЛКУ", weight=ft.FontWeight.W_700)], alignment=ft.MainAxisAlignment.CENTER),
         on_click=start_reconciliation_thread,
-        style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#2563EB", radius=12),
         height=52,
         expand=True
     )
 
-    def stat_mini_card(label: str, value: str, color):
+    def stat_mini_card(label: str, value: str, accent_hex: str):
         return ft.Container(
             expand=True,
-            bgcolor="#0B1120",
+            bgcolor="#090F1E",
             padding=14,
-            border_radius=10,
-            border=ft.Border.all(1, "#263449"),
+            border_radius=12,
+            border=ft.Border(
+                top=ft.BorderSide(2, accent_hex),
+                left=ft.BorderSide(1, "#1E293B"),
+                right=ft.BorderSide(1, "#1E293B"),
+                bottom=ft.BorderSide(1, "#1E293B"),
+            ),
             content=ft.Column(
                 spacing=4,
                 controls=[
                     ft.Text(label, size=12, color="#94A3B8"),
-                    ft.Text(value, size=22, weight=ft.FontWeight.BOLD, color=color)
+                    ft.Text(value, size=22, weight=ft.FontWeight.W_700, color=accent_hex)
                 ]
             )
         )
@@ -500,8 +643,10 @@ async def main(page: ft.Page):
         value=state["rdp_path"],
         expand=True,
         text_size=13,
-        bgcolor="#0B1120",
-        border_color="#334155",
+        bgcolor="#090F1E",
+        border_color="#26354D",
+        focused_border_color="#F59E0B",
+        border_radius=10,
         on_blur=lambda e: (
             state.__setitem__("rdp_path", e.control.value.strip(' "')),
             settings.__setitem__("elekon_rdp_path", e.control.value.strip(' "')),
@@ -514,10 +659,12 @@ async def main(page: ft.Page):
         value=datetime.now().strftime("%d.%m.%Y"),
         width=210,
         text_size=14,
-        bgcolor="#0B1120",
-        border_color="#334155"
+        bgcolor="#090F1E",
+        border_color="#26354D",
+        focused_border_color="#F59E0B",
+        border_radius=10,
     )
-    sw_filter_by_date = ft.Switch(label="Брать только строки за выбранную дату", value=True)
+    sw_filter_by_date = ft.Switch(label="Брать только строки за выбранную дату", value=True, active_color="#F59E0B")
 
     txt_elekon_paste = ft.TextField(
         label="Вставьте сюда скопированные строки из Elekon (Склады → Отгрузка клиенту из филиала → Ctrl+C)",
@@ -525,8 +672,10 @@ async def main(page: ft.Page):
         min_lines=6,
         max_lines=10,
         text_size=12,
-        bgcolor="#0B1120",
-        border_color="#334155",
+        bgcolor="#090F1E",
+        border_color="#26354D",
+        focused_border_color="#F59E0B",
+        border_radius=10,
         expand=True
     )
 
@@ -563,7 +712,7 @@ async def main(page: ft.Page):
                 f"Записи не распознаны (отфильтровано по дате: {skipped}). "
                 "Проверьте выбранную дату или скопируйте строки из Elekon."
             )
-            ship_status_text.color = ft.Colors.AMBER_400
+            ship_status_text.color = "#FBBF24"
             btn_apply_shipment_direct.disabled = True
             btn_apply_shipment_copy.disabled = True
         else:
@@ -571,16 +720,16 @@ async def main(page: ft.Page):
                 f"Распознано позиций: {len(records)}"
                 + (f" (пропущено за другие даты: {skipped})" if skipped else "")
             )
-            ship_status_text.color = ft.Colors.GREEN_400
+            ship_status_text.color = "#34D399"
             btn_apply_shipment_direct.disabled = False
             btn_apply_shipment_copy.disabled = False
 
             cols = [
-                ft.DataColumn(ft.Text("Клиент", weight=ft.FontWeight.BOLD, size=12)),
-                ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.BOLD, size=12)),
-                ft.DataColumn(ft.Text("Сч/Н", weight=ft.FontWeight.BOLD, size=12)),
-                ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.BOLD, size=12)),
-                ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Клиент", weight=ft.FontWeight.W_600, size=12)),
+                ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.W_600, size=12)),
+                ft.DataColumn(ft.Text("Сч/Н", weight=ft.FontWeight.W_600, size=12)),
+                ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.W_600, size=12)),
+                ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.W_600, size=12)),
             ]
             rows = []
             for rec in records[:50]:
@@ -590,7 +739,7 @@ async def main(page: ft.Page):
                         ft.DataCell(ft.Text(rec["ps"], size=12)),
                         ft.DataCell(ft.Text(rec["schn"], size=12)),
                         ft.DataCell(ft.Text(str(rec["qty"] if rec["qty"] is not None else "—"), size=12)),
-                        ft.DataCell(ft.Text(rec["rn_text"], size=12, color=ft.Colors.AMBER_300)),
+                        ft.DataCell(ft.Text(rec["rn_text"], size=12, color="#FBBF24")),
                     ])
                 )
             ship_preview_container.controls.append(
@@ -598,7 +747,7 @@ async def main(page: ft.Page):
                     ft.DataTable(
                         columns=cols,
                         rows=rows,
-                        border=ft.Border.all(1, "#334155"),
+                        border=ft.Border.all(1, "#26354D"),
                         heading_row_color="#1E293B",
                         data_row_min_height=34
                     )
@@ -623,7 +772,7 @@ async def main(page: ft.Page):
         btn_apply_shipment_direct.disabled = True
         btn_apply_shipment_copy.disabled = True
         ship_status_text.value = "Проставление р/н и закрашивание строк прямо в Посылке..." if is_direct else "Сохранение копии с р/н..."
-        ship_status_text.color = ft.Colors.BLUE_300
+        ship_status_text.color = "#60A5FA"
         page.update()
 
         def ship_worker():
@@ -647,8 +796,8 @@ async def main(page: ft.Page):
                     nf_controls.append(
                         ft.Text(
                             f"Не найдено в Посылке ({len(res['not_found'])} шт.):",
-                            weight=ft.FontWeight.BOLD,
-                            color=ft.Colors.AMBER_400,
+                            weight=ft.FontWeight.W_600,
+                            color="#FBBF24",
                             size=13
                         )
                     )
@@ -656,27 +805,27 @@ async def main(page: ft.Page):
                         nf_controls.append(
                             ft.Text(
                                 f"• {r['client']} | PS {r['ps']} | Сч/Н {r['schn']} | {r['rn_text']}",
-                                color=ft.Colors.AMBER_200,
+                                color="#FDE68A",
                                 size=12
                             )
                         )
 
                 ship_result_box.content = ft.Container(
-                    bgcolor="#162032",
-                    border_radius=14,
+                    bgcolor="#131C31",
+                    border_radius=16,
                     padding=18,
-                    border=ft.Border.all(1, "#263449"),
+                    border=ft.Border.all(1, "#22314A"),
                     content=ft.Column(
                         spacing=12,
                         controls=[
-                            ft.Text("Отчёт по отгрузке с филиала", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                            ft.Text("Отчёт по отгрузке с филиала", size=16, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
                             ft.Row(
-                                spacing=14,
+                                spacing=12,
                                 controls=[
-                                    stat_mini_card("Из Elekon", str(res["total_records"]), ft.Colors.BLUE_400),
-                                    stat_mini_card("Обновлено строк", str(res["updated_rows"]), ft.Colors.GREEN_400),
-                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), ft.Colors.CYAN_400),
-                                    stat_mini_card("Не найдено", str(len(res["not_found"])), ft.Colors.RED_400),
+                                    stat_mini_card("Из Elekon", str(res["total_records"]), "#60A5FA"),
+                                    stat_mini_card("Обновлено строк", str(res["updated_rows"]), "#34D399"),
+                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), "#22D3EE"),
+                                    stat_mini_card("Не найдено", str(len(res["not_found"])), "#F87171"),
                                 ]
                             ),
                             *nf_controls
@@ -692,10 +841,10 @@ async def main(page: ft.Page):
                     notify(f"Копия сохранена! Обновлено строк: {res['updated_rows']}", "success")
                     if os.path.exists(os.path.dirname(res["output_path"])):
                         subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
-                ship_status_text.color = ft.Colors.GREEN_400
+                ship_status_text.color = "#34D399"
             except Exception as ex:
                 ship_status_text.value = f"Ошибка: {ex}"
-                ship_status_text.color = ft.Colors.RED_400
+                ship_status_text.color = "#F87171"
                 notify(f"Ошибка: {ex}", "error")
             finally:
                 btn_apply_shipment_direct.disabled = False
@@ -733,21 +882,21 @@ async def main(page: ft.Page):
 
     btn_apply_shipment_direct = ft.Button(
         content=ft.Row(
-            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.BOLD)],
+            [ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.W_700)],
             alignment=ft.MainAxisAlignment.CENTER
         ),
         on_click=on_apply_shipment_direct_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#F59E0B", color=ft.Colors.BLACK, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#F59E0B", fg=ft.Colors.BLACK, radius=12),
         height=52,
         expand=True
     )
 
     btn_apply_shipment_copy = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS_ROUNDED, size=18), ft.Text("Сохранить копию...", weight=ft.FontWeight.W_600)], alignment=ft.MainAxisAlignment.CENTER),
         on_click=on_apply_shipment_copy_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#26354D", radius=12),
         height=52,
     )
 
@@ -755,35 +904,35 @@ async def main(page: ft.Page):
         scroll=ft.ScrollMode.AUTO,
         spacing=18,
         controls=[
-            ft.Text("Отгрузка клиенту с филиала", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text(
-                "Проставляет «р/н № от ДД.ММ.ГГг» из Elekon прямо в вашу Посылку (строго в блок «филиал» с проверкой количества и даты) и закрашивает строки оранжевым (#FFC000)",
-                size=14,
-                color="#94A3B8"
+            make_page_header(
+                "Отгрузка клиенту с филиала",
+                "Проставляет «р/н № от ДД.ММ.ГГг» из Elekon прямо в Посылку (строго в блок «филиал») и закрашивает строки оранжевым (#FFC000)",
+                ft.Icons.LOCAL_SHIPPING_ROUNDED,
+                ["#F59E0B", "#EA580C"],
             ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
+                bgcolor="#131C31",
+                border_radius=16,
                 padding=18,
-                border=ft.Border.all(1, "#263449"),
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=12,
                     controls=[
-                        ft.Text("Шаг 1. Elekon (удалённый рабочий стол)", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Text("Шаг 1. Elekon (удалённый рабочий стол)", size=15, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
                         ft.Row(
                             spacing=10,
                             controls=[
                                 txt_rdp_path,
                                 ft.Button(
-                                    content=ft.Text("Обзор"),
+                                    content=ft.Text("Обзор", weight=ft.FontWeight.W_600),
                                     on_click=pick_rdp_click,
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D"),
                                     height=44
                                 ),
                                 ft.Button(
-                                    content=ft.Row([ft.Icon(ft.Icons.DESKTOP_WINDOWS, size=18), ft.Text("Открыть Elekon.rdp")], spacing=6),
+                                    content=ft.Row([ft.Icon(ft.Icons.DESKTOP_WINDOWS_ROUNDED, size=18), ft.Text("Открыть Elekon.rdp", weight=ft.FontWeight.W_600)], spacing=6),
                                     on_click=on_launch_rdp,
-                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                                    style=btn_style("#2563EB"),
                                     height=44
                                 ),
                             ]
@@ -791,17 +940,23 @@ async def main(page: ft.Page):
                         ft.Row(
                             spacing=10,
                             controls=[
-                                ft.Text("Доступ: логин mskm2 | пароль 1232", size=13, color=ft.Colors.AMBER_300),
+                                ft.Container(
+                                    bgcolor="#2A1E08",
+                                    border=ft.Border.all(1, "#78350F"),
+                                    border_radius=8,
+                                    padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                                    content=ft.Text("Доступ: логин mskm2  |  пароль 1232", size=12, color="#FCD34D", weight=ft.FontWeight.W_600),
+                                ),
                                 ft.Button(
-                                    content=ft.Text("Копировать логин"),
+                                    content=ft.Text("Копировать логин", size=12),
                                     on_click=lambda _: copy_clip_and_notify("mskm2", "Логин mskm2 скопирован"),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D", radius=8),
                                     height=34
                                 ),
                                 ft.Button(
-                                    content=ft.Text("Копировать пароль"),
+                                    content=ft.Text("Копировать пароль", size=12),
                                     on_click=lambda _: copy_clip_and_notify("1232", "Пароль 1232 скопирован"),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D", radius=8),
                                     height=34
                                 ),
                             ]
@@ -810,29 +965,29 @@ async def main(page: ft.Page):
                 )
             ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
+                bgcolor="#131C31",
+                border_radius=16,
                 padding=18,
-                border=ft.Border.all(1, "#263449"),
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=12,
                     controls=[
-                        ft.Text("Шаг 2. Выберите день и вставьте таблицу из Elekon", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Text("Шаг 2. Выберите день и вставьте таблицу из Elekon", size=15, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
                         ft.Row(
-                            spacing=12,
+                            spacing=10,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
                                 txt_ship_date,
                                 ft.Button(
-                                    content=ft.Text("Сегодня"),
+                                    content=ft.Text("Сегодня", weight=ft.FontWeight.W_600),
                                     on_click=lambda _: on_set_date(0),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D"),
                                     height=42
                                 ),
                                 ft.Button(
-                                    content=ft.Text("Вчера"),
+                                    content=ft.Text("Вчера", weight=ft.FontWeight.W_600),
                                     on_click=lambda _: on_set_date(-1),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D"),
                                     height=42
                                 ),
                                 sw_filter_by_date,
@@ -840,28 +995,28 @@ async def main(page: ft.Page):
                         ),
                         txt_elekon_paste,
                         ft.Row(
-                            spacing=12,
+                            spacing=10,
                             controls=[
                                 ft.Button(
-                                    content=ft.Row([ft.Icon(ft.Icons.CONTENT_PASTE, size=18), ft.Text("Вставить из буфера")], spacing=6),
+                                    content=ft.Row([ft.Icon(ft.Icons.CONTENT_PASTE_ROUNDED, size=18), ft.Text("Вставить из буфера", weight=ft.FontWeight.W_600)], spacing=6),
                                     on_click=on_paste_clipboard,
-                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
-                                    height=46
+                                    style=btn_style("#2563EB"),
+                                    height=44
                                 ),
                                 ft.Button(
-                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH, size=18), ft.Text("Просчитать таблицу")], spacing=6),
+                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH_ROUNDED, size=18), ft.Text("Просчитать таблицу", weight=ft.FontWeight.W_600)], spacing=6),
                                     on_click=on_parse_elekon,
-                                    style=ft.ButtonStyle(bgcolor="#0D9488", color=ft.Colors.WHITE),
-                                    height=46
+                                    style=btn_style("#0D9488"),
+                                    height=44
                                 ),
                                 ft.Button(
-                                    content=ft.Text("Очистить"),
+                                    content=ft.Text("Очистить", weight=ft.FontWeight.W_600),
                                     on_click=lambda _: (
                                         setattr(txt_elekon_paste, "value", ""),
                                         on_parse_elekon()
                                     ),
-                                    style=ft.ButtonStyle(bgcolor="#475569", color=ft.Colors.WHITE),
-                                    height=46
+                                    style=btn_style("#334155"),
+                                    height=44
                                 ),
                             ]
                         ),
@@ -883,8 +1038,10 @@ async def main(page: ft.Page):
         value=state["pp_1c_path"],
         expand=True,
         text_size=13,
-        bgcolor="#0B1120",
-        border_color="#334155",
+        bgcolor="#090F1E",
+        border_color="#26354D",
+        focused_border_color="#EC4899",
+        border_radius=10,
         on_blur=lambda e: (
             state.__setitem__("pp_1c_path", e.control.value.strip(' "')),
             settings.__setitem__("last_pp_1c", e.control.value.strip(' "')),
@@ -897,10 +1054,12 @@ async def main(page: ft.Page):
         value=datetime.now().strftime("%d.%m.%Y"),
         width=210,
         text_size=14,
-        bgcolor="#0B1120",
-        border_color="#334155"
+        bgcolor="#090F1E",
+        border_color="#26354D",
+        focused_border_color="#EC4899",
+        border_radius=10,
     )
-    sw_pp_filter_date = ft.Switch(label="Брать только выбранную дату (если выкл — за весь период файла)", value=False)
+    sw_pp_filter_date = ft.Switch(label="Брать только выбранную дату (если выкл — за весь период файла)", value=False, active_color="#EC4899")
 
     pp_ship_status_text = ft.Text("Выберите Excel-файл из 1С (Универсальный отчет) и нажмите «Просчитать файл»...", size=13, color="#CBD5E1")
     pp_ship_preview_container = ft.Column(spacing=6)
@@ -918,7 +1077,7 @@ async def main(page: ft.Page):
             return
 
         pp_ship_status_text.value = "Чтение и разбор выгрузки из 1С..."
-        pp_ship_status_text.color = ft.Colors.BLUE_300
+        pp_ship_status_text.color = "#60A5FA"
         btn_apply_pp_direct.disabled = True
         btn_apply_pp_copy.disabled = True
         page.update()
@@ -938,23 +1097,23 @@ async def main(page: ft.Page):
                     pp_ship_status_text.value = (
                         f"Позиции с PS не найдены (отфильтровано по дате: {skipped_date}, прочих строк: {skipped_other})."
                     )
-                    pp_ship_status_text.color = ft.Colors.AMBER_400
+                    pp_ship_status_text.color = "#FBBF24"
                 else:
                     pp_ship_status_text.value = (
                         f"Распознано позиций из 1С: {len(records)}"
                         + (f" | пропущено за другие даты: {skipped_date}" if skipped_date else "")
                         + (f" | трафаретов/черновиков: {skipped_other}" if skipped_other else "")
                     )
-                    pp_ship_status_text.color = ft.Colors.GREEN_400
+                    pp_ship_status_text.color = "#34D399"
                     btn_apply_pp_direct.disabled = False
                     btn_apply_pp_copy.disabled = False
 
                     cols = [
-                        ft.DataColumn(ft.Text("Дата", weight=ft.FontWeight.BOLD, size=12)),
-                        ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.BOLD, size=12)),
-                        ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.BOLD, size=12)),
-                        ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.BOLD, size=12)),
-                        ft.DataColumn(ft.Text("Номенклатура", weight=ft.FontWeight.BOLD, size=12)),
+                        ft.DataColumn(ft.Text("Дата", weight=ft.FontWeight.W_600, size=12)),
+                        ft.DataColumn(ft.Text("PS", weight=ft.FontWeight.W_600, size=12)),
+                        ft.DataColumn(ft.Text("Кол-во", weight=ft.FontWeight.W_600, size=12)),
+                        ft.DataColumn(ft.Text("Расходная накладная", weight=ft.FontWeight.W_600, size=12)),
+                        ft.DataColumn(ft.Text("Номенклатура", weight=ft.FontWeight.W_600, size=12)),
                     ]
                     rows = []
                     for rec in list(reversed(records))[:50]:
@@ -963,7 +1122,7 @@ async def main(page: ft.Page):
                                 ft.DataCell(ft.Text(rec["date"], size=12)),
                                 ft.DataCell(ft.Text(rec["ps"], size=12)),
                                 ft.DataCell(ft.Text(str(rec["qty"] if rec["qty"] is not None else "—"), size=12)),
-                                ft.DataCell(ft.Text(rec["rn_text"], size=12, color="#FF99CC")),
+                                ft.DataCell(ft.Text(rec["rn_text"], size=12, color="#F472B6")),
                                 ft.DataCell(ft.Text(rec["nomenclature"][:42], size=12)),
                             ])
                         )
@@ -972,7 +1131,7 @@ async def main(page: ft.Page):
                             ft.DataTable(
                                 columns=cols,
                                 rows=rows,
-                                border=ft.Border.all(1, "#334155"),
+                                border=ft.Border.all(1, "#26354D"),
                                 heading_row_color="#1E293B",
                                 data_row_min_height=34
                             )
@@ -980,7 +1139,7 @@ async def main(page: ft.Page):
                     )
             except Exception as ex:
                 pp_ship_status_text.value = f"Ошибка разбора файла 1С: {ex}"
-                pp_ship_status_text.color = ft.Colors.RED_400
+                pp_ship_status_text.color = "#F87171"
                 notify(f"Ошибка 1С: {ex}", "error")
             finally:
                 page.update()
@@ -995,7 +1154,7 @@ async def main(page: ft.Page):
         btn_apply_pp_direct.disabled = True
         btn_apply_pp_copy.disabled = True
         pp_ship_status_text.value = "Проставление р/н и розовое закрашивание ПП прямо в Посылке..." if is_direct else "Сохранение копии с р/н (ПП)..."
-        pp_ship_status_text.color = ft.Colors.BLUE_300
+        pp_ship_status_text.color = "#60A5FA"
         page.update()
 
         def pp_worker():
@@ -1019,8 +1178,8 @@ async def main(page: ft.Page):
                     nf_controls.append(
                         ft.Text(
                             f"Не найдено в блоке ПП ({len(res['not_found'])} шт., показаны последние 20):",
-                            weight=ft.FontWeight.BOLD,
-                            color=ft.Colors.AMBER_400,
+                            weight=ft.FontWeight.W_600,
+                            color="#FBBF24",
                             size=13
                         )
                     )
@@ -1028,27 +1187,27 @@ async def main(page: ft.Page):
                         nf_controls.append(
                             ft.Text(
                                 f"• PS {r['ps']} | {r['rn_text']} | {r['nomenclature'][:40]}",
-                                color=ft.Colors.AMBER_200,
+                                color="#FDE68A",
                                 size=12
                             )
                         )
 
                 pp_ship_result_box.content = ft.Container(
-                    bgcolor="#162032",
-                    border_radius=14,
+                    bgcolor="#131C31",
+                    border_radius=16,
                     padding=18,
-                    border=ft.Border.all(1, "#263449"),
+                    border=ft.Border.all(1, "#22314A"),
                     content=ft.Column(
                         spacing=12,
                         controls=[
-                            ft.Text("Отчёт по отгрузке Печатных плат (1С)", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                            ft.Text("Отчёт по отгрузке Печатных плат (1С)", size=16, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
                             ft.Row(
-                                spacing=14,
+                                spacing=12,
                                 controls=[
-                                    stat_mini_card("Из 1С", str(res["total_records"]), ft.Colors.BLUE_400),
-                                    stat_mini_card("Закрашено строк", str(res["updated_rows"]), ft.Colors.GREEN_400),
-                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), ft.Colors.CYAN_400),
-                                    stat_mini_card("Не найдено", str(len(res["not_found"])), ft.Colors.RED_400),
+                                    stat_mini_card("Из 1С", str(res["total_records"]), "#60A5FA"),
+                                    stat_mini_card("Закрашено строк", str(res["updated_rows"]), "#34D399"),
+                                    stat_mini_card("Уже были с р/н", str(res["already_had_rn"]), "#22D3EE"),
+                                    stat_mini_card("Не найдено", str(len(res["not_found"])), "#F87171"),
                                 ]
                             ),
                             *nf_controls
@@ -1064,10 +1223,10 @@ async def main(page: ft.Page):
                     notify(f"Копия сохранена! Закрашено строк ПП: {res['updated_rows']}", "success")
                     if os.path.exists(os.path.dirname(res["output_path"])):
                         subprocess.Popen(f'explorer /select,"{res["output_path"]}"')
-                pp_ship_status_text.color = ft.Colors.GREEN_400
+                pp_ship_status_text.color = "#34D399"
             except Exception as ex:
                 pp_ship_status_text.value = f"Ошибка: {ex}"
-                pp_ship_status_text.color = ft.Colors.RED_400
+                pp_ship_status_text.color = "#F87171"
                 notify(f"Ошибка: {ex}", "error")
             finally:
                 btn_apply_pp_direct.disabled = False
@@ -1105,21 +1264,21 @@ async def main(page: ft.Page):
 
     btn_apply_pp_direct = ft.Button(
         content=ft.Row(
-            [ft.Icon(ft.Icons.CHECK_CIRCLE, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПП ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.BOLD)],
+            [ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=20), ft.Text("ПРОСТАВИТЬ р/н И ЗАКРАСИТЬ ПП ПРЯМО В ПОСЫЛКЕ", weight=ft.FontWeight.W_700)],
             alignment=ft.MainAxisAlignment.CENTER
         ),
         on_click=on_apply_pp_direct_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#F472B6", color=ft.Colors.BLACK, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#EC4899", fg=ft.Colors.WHITE, radius=12),
         height=52,
         expand=True
     )
 
     btn_apply_pp_copy = ft.Button(
-        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS, size=18), ft.Text("Сохранить копию...")], alignment=ft.MainAxisAlignment.CENTER),
+        content=ft.Row([ft.Icon(ft.Icons.SAVE_AS_ROUNDED, size=18), ft.Text("Сохранить копию...", weight=ft.FontWeight.W_600)], alignment=ft.MainAxisAlignment.CENTER),
         on_click=on_apply_pp_copy_click,
         disabled=True,
-        style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
+        style=btn_style("#26354D", radius=12),
         height=52,
     )
 
@@ -1127,61 +1286,61 @@ async def main(page: ft.Page):
         scroll=ft.ScrollMode.AUTO,
         spacing=18,
         controls=[
-            ft.Text("Отгрузка Печатных плат (1С)", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text(
-                "Проставляет «р/н № от ДД.ММ.ГГ» из 1С прямо в первый блок Посылки («Печатные платы», не трогая «филиал») и закрашивает строки розовым (#FF99CC)",
-                size=14,
-                color="#94A3B8"
+            make_page_header(
+                "Отгрузка Печатных плат (1С)",
+                "Проставляет «р/н № от ДД.ММ.ГГ» из 1С прямо в первый блок Посылки («Печатные платы») и закрашивает строки розовым (#FF99CC)",
+                ft.Icons.MEMORY_ROUNDED,
+                ["#EC4899", "#A855F7"],
             ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
+                bgcolor="#131C31",
+                border_radius=16,
                 padding=18,
-                border=ft.Border.all(1, "#263449"),
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=12,
                     controls=[
-                        ft.Text("Шаг 1. Выберите файл выгрузки из 1С (Универсальный отчет: Документ → Реализация → Товары)", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Text("Шаг 1. Выберите файл выгрузки из 1С (Универсальный отчет: Документ → Реализация → Товары)", size=15, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
                         ft.Row(
                             spacing=10,
                             controls=[
                                 txt_pp_1c_path,
                                 ft.Button(
-                                    content=ft.Row([ft.Icon(ft.Icons.FOLDER_OPEN, size=18), ft.Text("Выбрать Excel из 1С")], spacing=6),
+                                    content=ft.Row([ft.Icon(ft.Icons.FOLDER_OPEN_ROUNDED, size=18), ft.Text("Выбрать Excel из 1С", weight=ft.FontWeight.W_600)], spacing=6),
                                     on_click=pick_pp_1c_click,
-                                    style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                                    style=btn_style("#2563EB"),
                                     height=44
                                 ),
                             ]
                         ),
                         ft.Row(
-                            spacing=12,
+                            spacing=10,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
                                 txt_pp_ship_date,
                                 ft.Button(
-                                    content=ft.Text("Сегодня"),
+                                    content=ft.Text("Сегодня", weight=ft.FontWeight.W_600),
                                     on_click=lambda _: on_set_pp_date(0),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D"),
                                     height=42
                                 ),
                                 ft.Button(
-                                    content=ft.Text("Вчера"),
+                                    content=ft.Text("Вчера", weight=ft.FontWeight.W_600),
                                     on_click=lambda _: on_set_pp_date(-1),
-                                    style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE),
+                                    style=btn_style("#26354D"),
                                     height=42
                                 ),
                                 sw_pp_filter_date,
                             ]
                         ),
                         ft.Row(
-                            spacing=12,
+                            spacing=10,
                             controls=[
                                 ft.Button(
-                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH, size=18), ft.Text("Просчитать файл 1С")], spacing=6),
+                                    content=ft.Row([ft.Icon(ft.Icons.REFRESH_ROUNDED, size=18), ft.Text("Просчитать файл 1С", weight=ft.FontWeight.W_600)], spacing=6),
                                     on_click=on_parse_pp_1c,
-                                    style=ft.ButtonStyle(bgcolor="#0D9488", color=ft.Colors.WHITE),
-                                    height=46
+                                    style=btn_style("#0D9488"),
+                                    height=44
                                 ),
                             ]
                         ),
@@ -1195,7 +1354,7 @@ async def main(page: ft.Page):
         ]
     )
 
-    dashboard_cards = ft.Column(spacing=20)
+    dashboard_cards = ft.Column(spacing=18)
 
     def refresh_dashboard():
         history = load_history()
@@ -1206,27 +1365,31 @@ async def main(page: ft.Page):
         last_op = history[0] if history else None
 
         dashboard_cards.controls = [
-            ft.Text("Панель управления", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text("Сводная статистика работы системы автоматического сведения накладных", size=14, color="#94A3B8"),
+            make_page_header(
+                "Панель управления",
+                "Сводная статистика работы системы автоматического сведения накладных",
+                ft.Icons.DASHBOARD_ROUNDED,
+                ["#0EA5E9", "#2563EB"],
+            ),
             ft.Row(
-                spacing=14,
+                spacing=12,
                 controls=[
-                    stat_mini_card("Выполнено сведений", str(total_ops), ft.Colors.BLUE_400),
-                    stat_mini_card("Всего обработано строк", str(total_rows_all), ft.Colors.WHITE),
-                    stat_mini_card("Найдено совпадений", str(total_matched_all), ft.Colors.GREEN_400),
-                    stat_mini_card("Предупреждений", str(total_warnings_all), ft.Colors.AMBER_400),
+                    stat_mini_card("Выполнено сведений", str(total_ops), "#60A5FA"),
+                    stat_mini_card("Всего обработано строк", str(total_rows_all), "#C084FC"),
+                    stat_mini_card("Найдено совпадений", str(total_matched_all), "#34D399"),
+                    stat_mini_card("Предупреждений", str(total_warnings_all), "#FBBF24"),
                 ]
             ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
+                bgcolor="#131C31",
+                border_radius=16,
                 padding=20,
-                border=ft.Border.all(1, "#263449"),
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Text("Последнее сведение", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                        ft.Divider(color="#263449"),
+                        ft.Text("Последнее сведение", size=17, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
+                        ft.Divider(color="#22314A"),
                         ft.Text(
                             f"Дата и время: {last_op['timestamp']}\n"
                             f"Исходный файл: {last_op['posylka']}\n"
@@ -1247,8 +1410,12 @@ async def main(page: ft.Page):
         scroll=ft.ScrollMode.AUTO,
         spacing=18,
         controls=[
-            ft.Text("Сведение накладных", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text("Сводки читаются через локальный буфер (не отнимая «первую руку»), а результат записывается прямо в вашу Посылку", size=14, color="#94A3B8"),
+            make_page_header(
+                "Сведение накладных",
+                "Сводки читаются через локальный буфер (не отнимая «первую руку»), а результат записывается прямо в вашу Посылку",
+                ft.Icons.MERGE_TYPE_ROUNDED,
+                ["#2563EB", "#4F46E5"],
+            ),
             file_cards_container,
             ft.Row([btn_reconcile, btn_save_direct, btn_save_copy], spacing=12),
             progress_label,
@@ -1268,7 +1435,7 @@ async def main(page: ft.Page):
             ft.dropdown.Option("filial", "Сводка Филиал")
         ]
     )
-    preview_search = ft.TextField(label="Поиск по таблице (PS, фирма, доставка...)", expand=True, bgcolor="#0B1120")
+    preview_search = ft.TextField(label="Поиск по таблице (PS, фирма, доставка...)", expand=True, bgcolor="#090F1E", border_radius=10)
     preview_table_container = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True)
     preview_info_label = ft.Text("Отображается до 100 строк для быстрого просмотра", size=12, color="#94A3B8")
 
@@ -1299,7 +1466,7 @@ async def main(page: ft.Page):
             if src == "result":
                 df = state["result_df"]
                 if df is None:
-                    preview_table_container.controls = [ft.Text("Сначала выполните сведение посылки, чтобы увидеть результат.", color=ft.Colors.AMBER_400)]
+                    preview_table_container.controls = [ft.Text("Сначала выполните сведение посылки, чтобы увидеть результат.", color="#FBBF24")]
                     page.update()
                     return
             elif src == "posylka":
@@ -1310,7 +1477,7 @@ async def main(page: ft.Page):
                 df = read_excel_via_local_copy(state["filial_path"])
 
             if df is None:
-                preview_table_container.controls = [ft.Text("Выбранный файл не найден или не указан.", color=ft.Colors.RED_400)]
+                preview_table_container.controls = [ft.Text("Выбранный файл не найден или не указан.", color="#F87171")]
                 page.update()
                 return
 
@@ -1323,7 +1490,7 @@ async def main(page: ft.Page):
             preview_info_label.value = f"Всего строк в таблице: {len(df)} | Найдено по фильтру: {len(df_filtered)} (показаны первые 100)"
             df_show = df_filtered.head(100).fillna("")
 
-            cols = [ft.DataColumn(ft.Text(str(c), weight=ft.FontWeight.BOLD, size=12)) for c in df_show.columns[:12]]
+            cols = [ft.DataColumn(ft.Text(str(c), weight=ft.FontWeight.W_600, size=12)) for c in df_show.columns[:12]]
             rows = []
             for _, r in df_show.iterrows():
                 cells = [ft.DataCell(ft.Text(str(val)[:40], size=12)) for val in list(r)[:12]]
@@ -1332,13 +1499,13 @@ async def main(page: ft.Page):
             table = ft.DataTable(
                 columns=cols,
                 rows=rows,
-                border=ft.Border.all(1, "#334155"),
+                border=ft.Border.all(1, "#26354D"),
                 heading_row_color="#1E293B",
                 data_row_min_height=36
             )
             preview_table_container.controls = [ft.Row([table], scroll=ft.ScrollMode.AUTO)]
         except Exception as ex:
-            preview_table_container.controls = [ft.Text(f"Ошибка чтения таблицы: {ex}", color=ft.Colors.RED_400)]
+            preview_table_container.controls = [ft.Text(f"Ошибка чтения таблицы: {ex}", color="#F87171")]
         page.update()
 
     preview_source_dropdown.on_change = load_preview_data
@@ -1348,16 +1515,21 @@ async def main(page: ft.Page):
         expand=True,
         spacing=15,
         controls=[
-            ft.Text("Предварительный просмотр таблиц", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            make_page_header(
+                "Предпросмотр таблиц",
+                "Быстрый просмотр и поиск по Посылке и сводкам без блокировки файлов",
+                ft.Icons.TABLE_VIEW_ROUNDED,
+                ["#06B6D4", "#0284C7"],
+            ),
             ft.Row(
-                spacing=15,
+                spacing=12,
                 controls=[
                     preview_source_dropdown,
                     preview_search,
                     ft.Button(
-                        content=ft.Text("Обновить / Найти"),
+                        content=ft.Text("Обновить / Найти", weight=ft.FontWeight.W_600),
                         on_click=load_preview_data,
-                        style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
+                        style=btn_style("#2563EB"),
                         height=48
                     )
                 ]
@@ -1387,25 +1559,25 @@ async def main(page: ft.Page):
             out_p = item.get("output_path", "")
             history_list.controls.append(
                 ft.Container(
-                    bgcolor="#162032",
-                    border_radius=12,
+                    bgcolor="#131C31",
+                    border_radius=14,
                     padding=15,
-                    border=ft.Border.all(1, "#263449"),
+                    border=ft.Border.all(1, "#22314A"),
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
                             ft.Column(
                                 spacing=4,
                                 controls=[
-                                    ft.Text(f"{item.get('timestamp')} — {item.get('posylka')}", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.WHITE),
-                                    ft.Text(f"Совпадений: {item.get('matched')} из {item.get('total_rows')} | Предупреждений: {item.get('warnings_count')}", size=12, color=ft.Colors.GREEN_400),
+                                    ft.Text(f"{item.get('timestamp')} — {item.get('posylka')}", weight=ft.FontWeight.W_600, size=14, color=ft.Colors.WHITE),
+                                    ft.Text(f"Совпадений: {item.get('matched')} из {item.get('total_rows')} | Предупреждений: {item.get('warnings_count')}", size=12, color="#34D399"),
                                     ft.Text(f"Файл: {out_p}", size=11, color="#64748B")
                                 ]
                             ),
                             ft.Button(
-                                content=ft.Row([ft.Icon(ft.Icons.FOLDER, size=16), ft.Text("Открыть папку")]),
+                                content=ft.Row([ft.Icon(ft.Icons.FOLDER_ROUNDED, size=16), ft.Text("Открыть папку", weight=ft.FontWeight.W_600)]),
                                 on_click=lambda _, p=out_p: open_folder(p),
-                                style=ft.ButtonStyle(bgcolor="#334155", color=ft.Colors.WHITE)
+                                style=btn_style("#26354D")
                             )
                         ]
                     )
@@ -1416,15 +1588,19 @@ async def main(page: ft.Page):
         expand=True,
         spacing=15,
         controls=[
-            ft.Text("История операций", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-            ft.Text("Журнал всех выполненных сведений и сформированных отчётов", size=14, color="#94A3B8"),
+            make_page_header(
+                "История операций",
+                "Журнал всех выполненных сведений и сформированных отчётов",
+                ft.Icons.HISTORY_ROUNDED,
+                ["#10B981", "#059669"],
+            ),
             history_list
         ]
     )
 
-    txt_save_dir = ft.TextField(label="Локальная папка для резервных копий (Backups) и копий", value=settings.get("save_dir", ""), expand=True, bgcolor="#0B1120")
-    sw_autoload = ft.Switch(label="Автоматически подставлять последние файлы при запуске", value=settings.get("auto_load_files", True))
-    sw_backup = ft.Switch(label="Создавать локальную резервную копию (Backup) перед прямой записью в Посылку", value=settings.get("backup_results", True))
+    txt_save_dir = ft.TextField(label="Локальная папка для резервных копий (Backups) и копий", value=settings.get("save_dir", ""), expand=True, bgcolor="#090F1E", border_radius=10)
+    sw_autoload = ft.Switch(label="Автоматически подставлять последние файлы при запуске", value=settings.get("auto_load_files", True), active_color="#A855F7")
+    sw_backup = ft.Switch(label="Создавать локальную резервную копию (Backup) перед прямой записью в Посылку", value=settings.get("backup_results", True), active_color="#A855F7")
 
     def on_save_settings_click(e):
         settings["save_dir"] = txt_save_dir.value
@@ -1434,28 +1610,33 @@ async def main(page: ft.Page):
         notify("Настройки успешно сохранены!", "success")
 
     view_settings = ft.Column(
-        spacing=20,
+        spacing=18,
         controls=[
-            ft.Text("Настройки приложения", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            make_page_header(
+                "Настройки приложения",
+                "Папка локальных резервных копий и параметры автозагрузки",
+                ft.Icons.SETTINGS_ROUNDED,
+                ["#A855F7", "#7C3AED"],
+            ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
+                bgcolor="#131C31",
+                border_radius=16,
                 padding=20,
-                border=ft.Border.all(1, "#263449"),
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=15,
                     controls=[
                         ft.Row([
                             txt_save_dir,
-                            ft.Button(content=ft.Text("Выбрать папку"), on_click=pick_save_dir_click, height=48)
+                            ft.Button(content=ft.Text("Выбрать папку", weight=ft.FontWeight.W_600), on_click=pick_save_dir_click, style=btn_style("#26354D"), height=48)
                         ]),
                         sw_autoload,
                         sw_backup,
                         ft.Button(
-                            content=ft.Text("Сохранить настройки", weight=ft.FontWeight.BOLD),
+                            content=ft.Text("Сохранить настройки", weight=ft.FontWeight.W_700),
                             on_click=on_save_settings_click,
-                            style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.Colors.WHITE),
-                            height=45
+                            style=btn_style("#7C3AED"),
+                            height=46
                         )
                     ]
                 )
@@ -1464,20 +1645,25 @@ async def main(page: ft.Page):
     )
 
     view_about = ft.Column(
-        spacing=15,
+        spacing=18,
         controls=[
-            ft.Text("О программе", size=26, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            make_page_header(
+                "О программе",
+                "PCB Auto Excel — система автоматизации сведения и отгрузок",
+                ft.Icons.INFO_ROUNDED,
+                ["#6366F1", "#3B82F6"],
+            ),
             ft.Container(
-                bgcolor="#162032",
-                border_radius=14,
-                padding=25,
-                border=ft.Border.all(1, "#263449"),
+                bgcolor="#131C31",
+                border_radius=16,
+                padding=24,
+                border=ft.Border.all(1, "#22314A"),
                 content=ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.BOLD, color="#60A5FA"),
-                        ft.Text("Версия: 2.9 Commercial Edition (Windows 10 / 11)", size=14, color="#CBD5E1"),
-                        ft.Divider(color="#263449"),
+                        ft.Text("PCB Auto Excel — Автоматическое сведение накладных", size=18, weight=ft.FontWeight.W_700, color="#60A5FA"),
+                        ft.Text("Версия: 3.0 Pro Edition (Windows 10 / 11)", size=14, color="#CBD5E1"),
+                        ft.Divider(color="#22314A"),
                         ft.Text(
                             "Сводки читаются через локальный буфер (не отбирая «первую руку» у сотрудников). "
                             "Сведение накладных, отгрузка с филиала (Elekon, #FFC000) и отгрузка Печатных плат (1С, #FF99CC) "
@@ -1502,32 +1688,45 @@ async def main(page: ft.Page):
         view_about
     ]
 
-    content_area = ft.Container(content=view_reconcile, expand=True, padding=28, bgcolor="#0F172A")
+    content_area = ft.Container(content=view_reconcile, expand=True, padding=26, bgcolor="#0B1120")
 
     # ==========================================================================
-    # СТИЛЬНАЯ ВЫДЕЛЕННАЯ ЛЕВАЯ ПАНЕЛЬ (САЙДБАР)
+    # ЯРКАЯ СТИЛЬНАЯ ЛЕВАЯ ПАНЕЛЬ (САЙДБАР)
     # ==========================================================================
+    # (idx, label, icon_off, icon_on, accent_hex, tint_bg_hex)
     nav_items_spec = [
         ("РАБОТА С ПОСЫЛКОЙ", [
-            (0, "Главная", ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD, "#60A5FA"),
-            (1, "Сведение накладных", ft.Icons.MERGE_TYPE_OUTLINED, ft.Icons.MERGE_TYPE, "#3B82F6"),
-            (2, "Отгрузка с филиала", ft.Icons.LOCAL_SHIPPING_OUTLINED, ft.Icons.LOCAL_SHIPPING, "#F59E0B"),
-            (3, "Отгрузка ПП (1С)", ft.Icons.MEMORY_OUTLINED, ft.Icons.MEMORY, "#F472B6"),
+            (0, "Главная", ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD_ROUNDED, "#38BDF8", "#0C2D48"),
+            (1, "Сведение накладных", ft.Icons.MERGE_TYPE_OUTLINED, ft.Icons.MERGE_TYPE_ROUNDED, "#3B82F6", "#13294B"),
+            (2, "Отгрузка с филиала", ft.Icons.LOCAL_SHIPPING_OUTLINED, ft.Icons.LOCAL_SHIPPING_ROUNDED, "#F59E0B", "#36250B"),
+            (3, "Отгрузка ПП (1С)", ft.Icons.MEMORY_OUTLINED, ft.Icons.MEMORY_ROUNDED, "#EC4899", "#3B122C"),
         ]),
         ("ИНСТРУМЕНТЫ", [
-            (4, "Предпросмотр", ft.Icons.TABLE_VIEW_OUTLINED, ft.Icons.TABLE_VIEW, "#38BDF8"),
-            (5, "История операций", ft.Icons.HISTORY_OUTLINED, ft.Icons.HISTORY, "#34D399"),
+            (4, "Предпросмотр", ft.Icons.TABLE_VIEW_OUTLINED, ft.Icons.TABLE_VIEW_ROUNDED, "#06B6D4", "#0C2F3A"),
+            (5, "История операций", ft.Icons.HISTORY_OUTLINED, ft.Icons.HISTORY_ROUNDED, "#10B981", "#0A2E24"),
         ]),
         ("СИСТЕМА", [
-            (6, "Настройки", ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS, "#94A3B8"),
-            (7, "О программе", ft.Icons.INFO_OUTLINE, ft.Icons.INFO, "#94A3B8"),
+            (6, "Настройки", ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS_ROUNDED, "#A855F7", "#2A1640"),
+            (7, "О программе", ft.Icons.INFO_OUTLINE, ft.Icons.INFO_ROUNDED, "#818CF8", "#1E224A"),
         ]),
     ]
 
-    sidebar_nav_column = ft.Column(spacing=4, expand=True, scroll=ft.ScrollMode.AUTO)
+    nav_titles = {
+        0: "Главная",
+        1: "Сведение накладных",
+        2: "Отгрузка с филиала",
+        3: "Отгрузка ПП (1С)",
+        4: "Предпросмотр",
+        5: "История операций",
+        6: "Настройки",
+        7: "О программе",
+    }
+
+    sidebar_nav_column = ft.Column(spacing=5, expand=True, scroll=ft.ScrollMode.AUTO)
 
     def select_nav(idx: int):
         state["active_nav"] = idx
+        title_section_label.value = nav_titles.get(idx, "")
         if idx == 0:
             refresh_dashboard()
         elif idx == 4:
@@ -1538,13 +1737,13 @@ async def main(page: ft.Page):
         render_sidebar_items()
         page.update()
 
-    def build_nav_item(idx: int, label: str, icon_off, icon_on, accent_color: str):
+    def build_nav_item(idx: int, label: str, icon_off, icon_on, accent: str, tint_bg: str):
         is_active = (state["active_nav"] == idx)
         return ft.Container(
-            border_radius=10,
-            bgcolor="#17253B" if is_active else ft.Colors.TRANSPARENT,
-            border=ft.Border.all(1, "#2A3F5F") if is_active else ft.Border.all(1, ft.Colors.TRANSPARENT),
-            padding=ft.Padding.symmetric(horizontal=10, vertical=10),
+            border_radius=12,
+            bgcolor=tint_bg if is_active else ft.Colors.TRANSPARENT,
+            border=ft.Border.all(1, accent) if is_active else ft.Border.all(1, ft.Colors.TRANSPARENT),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=8),
             ink=True,
             on_click=lambda _, i=idx: select_nav(i),
             content=ft.Row(
@@ -1553,19 +1752,26 @@ async def main(page: ft.Page):
                 controls=[
                     ft.Container(
                         width=4,
-                        height=20,
+                        height=22,
                         border_radius=4,
-                        bgcolor=accent_color if is_active else ft.Colors.TRANSPARENT,
+                        bgcolor=accent if is_active else ft.Colors.TRANSPARENT,
                     ),
-                    ft.Icon(
-                        icon_on if is_active else icon_off,
-                        size=19,
-                        color=accent_color if is_active else "#94A3B8",
+                    ft.Container(
+                        width=30,
+                        height=30,
+                        border_radius=8,
+                        bgcolor=accent if is_active else tint_bg,
+                        alignment=ft.Alignment(0, 0),
+                        content=ft.Icon(
+                            icon_on if is_active else icon_off,
+                            size=17,
+                            color=ft.Colors.WHITE if is_active else accent,
+                        ),
                     ),
                     ft.Text(
                         label,
                         size=13,
-                        weight=ft.FontWeight.W_600 if is_active else ft.FontWeight.W_400,
+                        weight=ft.FontWeight.W_600 if is_active else ft.FontWeight.W_500,
                         color=ft.Colors.WHITE if is_active else "#CBD5E1",
                         expand=True,
                     ),
@@ -1577,77 +1783,87 @@ async def main(page: ft.Page):
         controls = []
         for sec_idx, (section_title, items) in enumerate(nav_items_spec):
             if sec_idx > 0:
-                controls.append(ft.Container(height=10))
+                controls.append(ft.Container(height=8))
             controls.append(
                 ft.Container(
                     padding=ft.Padding.only(left=14, bottom=4, top=4),
                     content=ft.Text(
                         section_title,
                         size=10,
-                        weight=ft.FontWeight.BOLD,
+                        weight=ft.FontWeight.W_700,
                         color="#64748B",
                     )
                 )
             )
-            for idx, label, icon_off, icon_on, accent in items:
-                controls.append(build_nav_item(idx, label, icon_off, icon_on, accent))
+            for idx, label, icon_off, icon_on, accent, tint_bg in items:
+                controls.append(build_nav_item(idx, label, icon_off, icon_on, accent, tint_bg))
         sidebar_nav_column.controls = controls
 
     render_sidebar_items()
 
     sidebar = ft.Container(
-        width=265,
-        bgcolor="#090E1A",
+        width=272,
+        gradient=ft.LinearGradient(
+            begin=ft.Alignment(0, -1),
+            end=ft.Alignment(0, 1),
+            colors=["#0B1224", "#080D1A"],
+        ),
         border=ft.Border(right=ft.BorderSide(1, "#1E293B")),
-        padding=ft.Padding.symmetric(horizontal=14, vertical=18),
+        padding=ft.Padding.symmetric(horizontal=14, vertical=16),
         content=ft.Column(
             expand=True,
             spacing=14,
             controls=[
-                # Шапка-бренд левой панели
+                # Яркая бренд-карточка вверху сайдбара
                 ft.Container(
-                    bgcolor="#111A2E",
-                    border_radius=12,
+                    bgcolor="#111C33",
+                    border_radius=14,
                     padding=12,
-                    border=ft.Border.all(1, "#1E293B"),
+                    border=ft.Border.all(1, "#223354"),
                     content=ft.Row(
                         spacing=12,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
                             ft.Container(
-                                width=38,
-                                height=38,
-                                border_radius=10,
-                                bgcolor="#2563EB",
+                                width=42,
+                                height=42,
+                                border_radius=12,
+                                gradient=ft.LinearGradient(
+                                    begin=ft.Alignment(-1, -1),
+                                    end=ft.Alignment(1, 1),
+                                    colors=["#3B82F6", "#8B5CF6", "#EC4899"],
+                                ),
                                 alignment=ft.Alignment(0, 0),
-                                content=ft.Icon(ft.Icons.MEMORY, color=ft.Colors.WHITE, size=22),
+                                content=ft.Icon(ft.Icons.MEMORY_ROUNDED, color=ft.Colors.WHITE, size=24),
                             ),
                             ft.Column(
-                                spacing=1,
+                                spacing=2,
                                 controls=[
-                                    ft.Text("PCB Auto Excel", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                                    ft.Text("Накладные • v2.9", size=11, color="#60A5FA"),
+                                    ft.Text("PCB Auto Excel", size=15, weight=ft.FontWeight.W_700, color=ft.Colors.WHITE),
+                                    ft.Container(
+                                        bgcolor="#172554",
+                                        border_radius=6,
+                                        padding=ft.Padding.symmetric(horizontal=7, vertical=2),
+                                        content=ft.Text("PRO • v3.0", size=10, weight=ft.FontWeight.W_700, color="#60A5FA"),
+                                    ),
                                 ]
                             )
                         ]
                     )
                 ),
-                ft.Divider(height=1, color="#1E293B"),
-                # Основное меню
                 sidebar_nav_column,
-                ft.Divider(height=1, color="#1E293B"),
-                # Нижний бейдж защиты
+                # Нижний статус-бейдж защиты
                 ft.Container(
-                    bgcolor="#0D1F1A",
-                    border_radius=10,
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=9),
-                    border=ft.Border.all(1, "#134E4A"),
+                    bgcolor="#08241C",
+                    border_radius=12,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                    border=ft.Border.all(1, "#0F4C3A"),
                     content=ft.Row(
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Icon(ft.Icons.VERIFIED_USER, color="#34D399", size=16),
-                            ft.Text("«Первая рука» защищена", size=11, color="#A7F3D0", weight=ft.FontWeight.W_500),
+                            ft.Container(width=8, height=8, border_radius=8, bgcolor="#34D399"),
+                            ft.Text("«Первая рука» защищена", size=12, color="#A7F3D0", weight=ft.FontWeight.W_600),
                         ]
                     )
                 ),
@@ -1655,19 +1871,36 @@ async def main(page: ft.Page):
         )
     )
 
+    # Тонкая цветная градиентная полоска под шапкой для акцента
+    accent_strip = ft.Container(
+        height=2,
+        gradient=ft.LinearGradient(
+            begin=ft.Alignment(-1, 0),
+            end=ft.Alignment(1, 0),
+            colors=["#3B82F6", "#8B5CF6", "#EC4899", "#F59E0B"],
+        )
+    )
+
     page.add(
-        ft.Row(
+        ft.Column(
             expand=True,
             spacing=0,
             controls=[
-                sidebar,
-                content_area
+                top_bar,
+                accent_strip,
+                ft.Row(
+                    expand=True,
+                    spacing=0,
+                    controls=[
+                        sidebar,
+                        content_area
+                    ]
+                )
             ]
         )
     )
     page.update()
 
-    # Нативная асинхронная фоновая загрузка после отрисовки окна (без гонки потоков)
     async def initial_background_load():
         try:
             await asyncio.sleep(0.4)
