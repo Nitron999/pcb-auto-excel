@@ -15,6 +15,27 @@ THICK_SIDE = Side(style='thick')
 THICK_BORDER = Border(left=THICK_SIDE, right=THICK_SIDE, top=THICK_SIDE, bottom=THICK_SIDE)
 ALIGN_CENTER = Alignment(horizontal='center', vertical='center')
 
+ORG_STOPWORDS = {
+    "ооо", "оао", "зао", "пао", "ао", "ип", "нпп", "нпо", "нии", "цнии",
+    "фгуп", "фгбу", "фгаоу", "гуп", "муп", "гбу", "кб", "скб", "окб",
+    "гк", "тк", "тпк", "мпотк", "пп", "завод", "фирма", "компания",
+    "группа", "групп", "центр", "институт", "университет", "академия",
+    "лаборатория", "автоматизация", "автоматика", "сервис", "пром",
+    "торг", "трейд", "платы", "компонент", "плюс", "рус", "система",
+    "системы", "прибор", "электро", "техно", "инновация", "сенсор",
+}
+ORG_SUBSTRINGS = ("сертиф", "печатн")
+CH_L_PATTERN = re.compile(
+    r'\(\s*(?:ч\.?\s*/?\s*л\.?|ф\.?\s*/?\s*л\.?|физ\.?\s*л(?:ицо)?\.?|частн\w*)\s*\)',
+    re.IGNORECASE
+)
+PATRONYMIC_ENDINGS = (
+    "ович", "евич", "ьевич", "ич",
+    "овна", "евна", "ьевна", "ична", "инична",
+    "оглы", "кызы", "улы", "кизи",
+)
+CHECKBOX_TOKENS = {"", "true", "false", "да", "нет", "✓", "☑", "☐", "v"}
+
 
 def launch_elekon_rdp(rdp_path: str):
     """Запускает Elekon.rdp через стандартный клиент mstsc.exe."""
@@ -104,6 +125,71 @@ def _extract_int_qty(val):
     return int(m.group(1)) if m else None
 
 
+def _normalize_fio(name: str) -> str:
+    """Нормализует ФИО: убирает (чл), знаки препинания, переводит в нижний регистр и ё -> е."""
+    s = (name or "").strip()
+    s = CH_L_PATTERN.sub("", s)
+    s = s.lower().replace("ё", "е")
+    s = re.sub(r'[^а-яa-z\-\s]', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+
+def _is_private_person(name: str) -> bool:
+    """
+    Определяет, является ли строка в колонке 'Клиент' частным лицом (ФИО).
+    Исключает ООО/АО/ПАО/ЗАО/ИП/НПП/ПП и любые организации.
+    """
+    if not name or not name.strip():
+        return False
+    raw = name.strip()
+    low = raw.lower().replace("ё", "е")
+
+    # Запрещаем кавычки и цифры (признак юрлиц)
+    if re.search(r'["«»\d]', raw):
+        return False
+
+    for sub in ORG_SUBSTRINGS:
+        if sub in low:
+            return False
+
+    tokens_all = re.findall(r'[а-яa-z]+', low)
+    if any(t in ORG_STOPWORDS for t in tokens_all):
+        return False
+
+    has_chl_tag = bool(CH_L_PATTERN.search(raw))
+    cleaned = CH_L_PATTERN.sub("", raw).strip(" .,\t")
+
+    # Если после удаления (чл) остались другие скобки — это организация/примечание
+    if "(" in cleaned or ")" in cleaned:
+        return False
+
+    # Фамилия + инициалы (например "Иванов И.И." или "Иванов И. И.")
+    if re.match(r'^[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)?\s+[А-ЯЁа-яё]\.\s*[А-ЯЁа-яё]\.?$', cleaned):
+        return True
+
+    words = [w.strip(".,") for w in cleaned.split() if w.strip(".,")]
+    if not words:
+        return False
+
+    # Все слова должны быть на кириллице (допускается дефис в двойной фамилии)
+    for w in words:
+        if not re.match(r'^[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)?$', w):
+            return False
+
+    # Явная пометка (чл) + 2–3 кириллических слова
+    if has_chl_tag and 2 <= len(words) <= 3:
+        return True
+
+    # Стандартное ФИО: 3 слова и 3-е слово оканчивается как отчество (или инициал)
+    if len(words) == 3:
+        patr = words[2].lower().replace("ё", "е")
+        if any(patr.endswith(end) for end in PATRONYMIC_ENDINGS) or len(patr) == 1:
+            return True
+
+    return False
+
+
 def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
     """
     Ищет комбинацию незакрытых строк (предпочитая более свежие),
@@ -113,7 +199,6 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
     if len(pool) < 2:
         return None
 
-    # Ограничиваем глубину поиска до 25 последних кандидатов для мгновенной работы
     pool = pool[:25]
     total_avail = sum(c[qty_field] for c in pool)
     if total_avail < target_qty:
@@ -121,7 +206,6 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
     if total_avail == target_qty:
         return pool
 
-    # Суффиксные суммы для быстрого отсечения
     suffix_sums = [0] * (len(pool) + 1)
     for i in range(len(pool) - 1, -1, -1):
         suffix_sums[i] = suffix_sums[i + 1] + pool[i][qty_field]
@@ -134,12 +218,10 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
             return True
         if idx >= len(pool) or curr_sum > target_qty or curr_sum + suffix_sums[idx] < target_qty:
             return False
-        # Пробуем взять текущий элемент
         chosen.append(pool[idx])
         if dfs(idx + 1, curr_sum + pool[idx][qty_field], chosen):
             return True
         chosen.pop()
-        # Пробуем пропустить текущий элемент
         return dfs(idx + 1, curr_sum, chosen)
 
     if dfs(0, 0, []):
@@ -149,9 +231,12 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
 
 def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bool = True):
     """
-    Парсит скопированную таблицу из Elekon ('Отгрузка клиенту из филиала').
-    Ожидаемые колонки в строке (разделитель Tab):
-    [опц. чекбокс] | Клиент | Номер специи (PS) | Номер документа | Счета по заказу (Сч/Н) | Количество | Дата операции
+    Автоматически распознаёт ОБА формата таблиц из Elekon:
+    1) 'Отгрузка клиенту из филиала':
+       [чекбокс] | Клиент | PS | Номер документа | Сч/Н | Количество | Дата операции
+    2) 'Документы реализации':
+       [чекбокс] | Клиент | Номер | Дата
+       -> из этого формата берутся ТОЛЬКО частные лица (ФИО), юрлица и ИП пропускаются.
     """
     records = []
     skipped_by_date = 0
@@ -164,18 +249,31 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
 
     for line in lines:
         low = line.lower()
-        if "номер докумен" in low or "дата операции" in low or ("клиент" in low and "счета" in low):
+        if (
+            "номер докумен" in low
+            or "дата операции" in low
+            or ("клиент" in low and "счета" in low)
+            or ("клиент" in low and "номер" in low and "дата" in low)
+        ):
             continue
 
         parts = [p.strip() for p in line.split("\t")]
-        while parts and parts[0] == "":
+        while parts and parts[0].lower() in CHECKBOX_TOKENS:
+            parts.pop(0)
+        if len(parts) >= 4 and parts[0] in {"0", "1", "-1", "+", "-"} and not parts[1].isdigit():
             parts.pop(0)
 
-        if len(parts) < 4:
+        if len(parts) < 3:
             parts = [p.strip() for p in re.split(r'\s{2,}', line.strip()) if p.strip()]
+            while parts and parts[0].lower() in CHECKBOX_TOKENS:
+                parts.pop(0)
 
-        if len(parts) < 4:
-            continue
+        if len(parts) < 3:
+            m_space = re.match(r'^(.+?)\s+(\d{3,8})\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$', line.strip())
+            if m_space:
+                parts = [m_space.group(1).strip(), m_space.group(2), m_space.group(3)]
+            else:
+                continue
 
         op_date_full = ""
         date_idx = -1
@@ -190,15 +288,10 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
             skipped_by_date += 1
             continue
 
-        client = parts[0]
-        ps = ""
-        doc_num = ""
-        schn = ""
-        qty = None
-
         end_search = date_idx if date_idx > 0 else len(parts)
         num_indices = [i for i in range(1, end_search) if re.match(r'^\d+$', parts[i])]
 
+        # РЕЖИМ 1: Стандартная таблица 'Отгрузка клиенту из филиала' (PS, Номер док, Сч/Н, [Кол-во], Дата)
         if len(num_indices) >= 3:
             i_ps = num_indices[0]
             i_doc = num_indices[1]
@@ -206,27 +299,49 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
             ps = parts[i_ps]
             doc_num = parts[i_doc]
             schn = parts[i_sn]
-            if len(num_indices) >= 4:
-                qty = int(parts[num_indices[3]])
-            if i_ps > 1:
-                client = " ".join(parts[:i_ps]).strip()
-        else:
+            qty = int(parts[num_indices[3]]) if len(num_indices) >= 4 else None
+            client = " ".join(parts[:i_ps]).strip() if i_ps > 1 else parts[0]
+
+            if not ps or not doc_num or not schn:
+                continue
+
+            doc_date = op_date_full or target_date or datetime.now().strftime("%d.%m.%Y")
+            records.append({
+                "match_mode": "ps_schn",
+                "client": client,
+                "ps": ps,
+                "doc_num": doc_num,
+                "schn": schn,
+                "qty": qty,
+                "date": doc_date,
+                "date_obj": parse_date_obj(doc_date),
+                "rn_text": f"р/н {doc_num} от {to_short_date(doc_date)}г"
+            })
             continue
 
-        if not ps or not doc_num or not schn:
-            continue
+        # РЕЖИМ 2: Таблица 'Документы реализации' (Клиент, Номер, Дата) -> ТОЛЬКО частные лица (ФИО)
+        if len(num_indices) == 1 and date_idx >= 2:
+            i_doc = num_indices[0]
+            doc_num = parts[i_doc]
+            client = " ".join(parts[:i_doc]).strip()
+            if not client or not doc_num:
+                continue
+            if not _is_private_person(client):
+                continue
 
-        doc_date = op_date_full or target_date or datetime.now().strftime("%d.%m.%Y")
-        records.append({
-            "client": client,
-            "ps": ps,
-            "doc_num": doc_num,
-            "schn": schn,
-            "qty": qty,
-            "date": doc_date,
-            "date_obj": parse_date_obj(doc_date),
-            "rn_text": f"р/н {doc_num} от {to_short_date(doc_date)}г"
-        })
+            doc_date = op_date_full or target_date or datetime.now().strftime("%d.%m.%Y")
+            records.append({
+                "match_mode": "fio",
+                "client": client,
+                "fio_key": _normalize_fio(client),
+                "ps": "ЧЛ (ФИО)",
+                "doc_num": doc_num,
+                "schn": "—",
+                "qty": None,
+                "date": doc_date,
+                "date_obj": parse_date_obj(doc_date),
+                "rn_text": f"р/н {doc_num} от {to_short_date(doc_date)}г"
+            })
 
     return records, skipped_by_date
 
@@ -240,9 +355,10 @@ def apply_filial_shipment_to_posylka(
 ):
     """
     Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
-    СТРОГО в блоке 'филиал' (не трогая 'Печатные платы') по (PS + Сч/Н + Кол-во + Дата),
-    включая сборные отгрузки (когда сумма нескольких открытых строк равна количеству в Elekon),
-    проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
+    СТРОГО в блоке 'филиал' (не трогая 'Печатные платы'):
+    - для 'Отгрузка клиенту из филиала': по (PS + Сч/Н + Кол-во + Дата), включая сборные отгрузки;
+    - для 'Документы реализации' (частные лица): по нормализованному ФИО + Дата (строго по строкам ЧЛ).
+    Проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
     после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
     real_pos = resolve_shortcut(posylka_path)
@@ -278,7 +394,8 @@ def apply_filial_shipment_to_posylka(
         current_block_date = None
 
         for r in range(2, ws.max_row + 1):
-            c1_str = str(ws.cell(row=r, column=1).value or "").strip().lower()
+            c1_raw = str(ws.cell(row=r, column=1).value or "").strip()
+            c1_str = c1_raw.lower()
             c4_str = str(ws.cell(row=r, column=4).value or "").upper()
             c5_str = str(ws.cell(row=r, column=5).value or "").upper()
 
@@ -303,7 +420,7 @@ def apply_filial_shipment_to_posylka(
 
             c_ps = _clean_digits(ws.cell(row=r, column=2).value)
             c_sn = _clean_digits(ws.cell(row=r, column=4).value)
-            if not c_ps or not c_sn:
+            if not c_ps:
                 continue
 
             curr_rn = ws.cell(row=r, column=12).value
@@ -316,6 +433,9 @@ def apply_filial_shipment_to_posylka(
                 "row": r,
                 "ps": c_ps,
                 "schn": c_sn,
+                "firm_raw": c1_raw,
+                "firm_fio": _normalize_fio(c1_raw),
+                "firm_is_private": _is_private_person(c1_raw),
                 "qty_otg": qty_otg,
                 "qty_pol": qty_pol,
                 "block_date": current_block_date,
@@ -344,8 +464,15 @@ def apply_filial_shipment_to_posylka(
             cand["used"] = True
             cand["has_rn"] = True
 
-        # 2. Для каждой записи из Elekon ищем точное совпадение (1 строка или сумма нескольких строк)
-        for rec in records:
+        # Сначала обычные записи (PS + Сч/Н), затем ЧЛ в хронологическом порядке
+        ps_records = [r for r in records if r.get("match_mode") != "fio"]
+        fio_records = sorted(
+            [r for r in records if r.get("match_mode") == "fio"],
+            key=lambda x: (x.get("date_obj") or datetime.min.date(), int(x["doc_num"]) if str(x.get("doc_num", "")).isdigit() else 0)
+        )
+
+        # 2А. Стандартный режим: PS + Сч/Н + Кол-во + Дата
+        for rec in ps_records:
             rec_ps = rec["ps"]
             rec_sn = rec["schn"]
             rec_qty = rec.get("qty")
@@ -358,39 +485,34 @@ def apply_filial_shipment_to_posylka(
 
             same_key = [
                 c for c in filial_candidates
-                if not c["used"] and c["ps"] == rec_ps and c["schn"] == rec_sn and date_ok(c)
+                if not c["used"] and c["schn"] and c["ps"] == rec_ps and c["schn"] == rec_sn and date_ok(c)
             ]
             open_same_key = [c for c in same_key if not c["has_rn"]]
 
             chosen_list = []
 
-            # Приоритет 1: точное совпадение 1 строки по 'Отгрузить!'
             if rec_qty is not None:
                 for c in open_same_key:
                     if c["qty_otg"] == rec_qty:
                         chosen_list = [c]
                         break
 
-            # Приоритет 2: точное совпадение 1 строки по 'Получено' (до скобки)
             if not chosen_list and rec_qty is not None:
                 for c in open_same_key:
                     if c["qty_pol"] == rec_qty:
                         chosen_list = [c]
                         break
 
-            # Приоритет 3: сборная отгрузка — несколько открытых строк в сумме дают ровно rec_qty (по 'Отгрузить!')
             if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
                 subset = _find_exact_subset(open_same_key, rec_qty, "qty_otg")
                 if subset:
                     chosen_list = subset
 
-            # Приоритет 4: сборная отгрузка по 'Получено'
             if not chosen_list and rec_qty is not None and len(open_same_key) >= 2:
                 subset = _find_exact_subset(open_same_key, rec_qty, "qty_pol")
                 if subset:
                     chosen_list = subset
 
-            # Приоритет 5: если количество в Elekon не распознано
             if not chosen_list and rec_qty is None and open_same_key:
                 chosen_list = [open_same_key[0]]
 
@@ -419,6 +541,58 @@ def apply_filial_shipment_to_posylka(
                         **rec,
                         "rn_text": f"{rec['rn_text']}{qty_note}"
                     })
+
+        # 2Б. Режим 'Документы реализации': ТОЛЬКО частные лица (ФИО + Дата)
+        for rec in fio_records:
+            rec_fio = rec.get("fio_key") or _normalize_fio(rec.get("client", ""))
+            rec_words = rec_fio.split()
+            rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
+
+            def date_ok_fio(cand):
+                if rec_date and cand["block_date"] and cand["block_date"] > rec_date:
+                    return False
+                return True
+
+            # Приоритет 1: точное совпадение полного ФИО (строго по строкам ЧЛ)
+            matched_cands = [
+                c for c in filial_candidates
+                if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and c["firm_fio"] == rec_fio
+            ]
+
+            # Приоритет 2: совпадение по Фамилия + Имя (если в Посылке указано без отчества)
+            if not matched_cands and len(rec_words) >= 2:
+                matched_cands = [
+                    c for c in filial_candidates
+                    if not c["used"]
+                    and c["firm_is_private"]
+                    and date_ok_fio(c)
+                    and len(c["firm_fio"].split()) >= 2
+                    and c["firm_fio"].split()[:2] == rec_words[:2]
+                ]
+
+            open_cands = [c for c in matched_cands if not c["has_rn"]]
+
+            if open_cands:
+                # Берём самый свежий открытый заказ (и все его строки с тем же Сч/Н)
+                anchor = open_cands[0]
+                if anchor["schn"]:
+                    chosen_group = [c for c in open_cands if c["schn"] == anchor["schn"]]
+                else:
+                    chosen_group = [anchor]
+
+                for c in chosen_group:
+                    mark_row(c, rec["rn_text"])
+                    updated_rows += 1
+            else:
+                closed_cands = [c for c in matched_cands if c["has_rn"]]
+                if closed_cands:
+                    anchor = closed_cands[0]
+                    for c in closed_cands:
+                        if not anchor["schn"] or c["schn"] == anchor["schn"]:
+                            c["used"] = True
+                    already_had_rn += 1
+                else:
+                    not_found.append(rec)
 
         wb.save(tmp_out)
         wb.close()
