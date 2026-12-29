@@ -110,10 +110,41 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
     return None
 
 
+def _read_excel_rows(local_path: str, orig_path: str = "") -> list:
+    """Читает строки первого листа как из .xlsx (openpyxl), так и из старого .xls (xlrd)."""
+    with open(local_path, "rb") as f:
+        raw_bytes = f.read()
+
+    is_zip_xlsx = raw_bytes[:4] == b"PK\x03\x04"
+    is_old_xls = (raw_bytes[:4] == b"\xd0\xcf\x11\xe0") or (
+        not is_zip_xlsx and os.path.splitext(orig_path or local_path)[1].lower() == ".xls"
+    )
+
+    if is_old_xls:
+        try:
+            import xlrd
+        except ImportError:
+            raise ValueError(
+                "Файл сохранён в старом формате .xls. В 1С при сохранении выберите "
+                "«Лист Excel 2007-... (.xlsx)» или добавьте xlrd в requirements.txt."
+            )
+        wb_xls = xlrd.open_workbook(file_contents=raw_bytes)
+        sh = wb_xls.sheet_by_index(0)
+        rows = [sh.row_values(r) for r in range(sh.nrows)]
+        wb_xls.release_resources()
+        return rows
+
+    wb = openpyxl.load_workbook(local_path, data_only=True, read_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    return rows
+
+
 def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_filter: bool = False):
     """
     Читает выгрузку из 1С ('Универсальный отчет: Реализация (акты, накладные, УПД) — Товары')
-    через локальную временную копию.
+    в формате .xlsx или .xls через локальную временную копию.
     Извлекает: номер документа (без ведущих нулей), дату, PS из Номенклатуры и Количество.
     Формирует текст 'р/н {Номер} от {ДД.ММ.ГГ}'.
     """
@@ -126,15 +157,14 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
 
     try:
         local_1c = copy_to_local_temp(real_path, temp_dir, "report_1c")
-        wb = openpyxl.load_workbook(local_1c, data_only=True, read_only=True)
-        ws = wb.active
+        all_rows = _read_excel_rows(local_1c, orig_path=real_path)
 
         doc_col = None
         nom_col = None
         qty_col = None
         header_row_idx = None
 
-        for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=30, values_only=True), start=1):
+        for r_idx, row in enumerate(all_rows[:30]):
             row_strs = [str(c).strip() if c is not None else "" for c in row]
             c_doc = c_nom = c_qty = None
             for idx, text in enumerate(row_strs):
@@ -151,7 +181,6 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
                 break
 
         if header_row_idx is None:
-            wb.close()
             raise ValueError(
                 "Не найдены колонки «Реализация», «Номенклатура» и «Количество». "
                 "Убедитесь, что файл выгружен через Универсальный отчет (Документ → Реализация → Товары)."
@@ -161,7 +190,7 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
         skipped_by_date = 0
         skipped_other = 0
 
-        for row in ws.iter_rows(min_row=header_row_idx + 1, values_only=True):
+        for row in all_rows[header_row_idx + 1:]:
             if not row or len(row) <= max(doc_col, nom_col, qty_col):
                 continue
 
@@ -205,7 +234,6 @@ def parse_1c_universal_report(excel_path: str, filter_date: str = "", use_date_f
                 "rn_text": f"р/н {doc_num} от {to_short_date(doc_date)}"
             })
 
-        wb.close()
         records.sort(key=lambda x: (x["date_obj"] or datetime.min.date(), int(x["doc_num"])))
 
         return records, skipped_by_date, skipped_other
