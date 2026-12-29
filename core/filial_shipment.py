@@ -112,6 +112,37 @@ def _clean_digits(val) -> str:
     return s if s.isdigit() else ""
 
 
+def _norm_schn(val) -> str:
+    """Нормализует номер счёта без ведущих нулей ('0671' -> '671', '0056' -> '56')."""
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    s = s.strip(" .")
+    if s.isdigit():
+        return s.lstrip("0") or "0"
+    return ""
+
+
+def _extract_schn_set(val) -> set:
+    """Извлекает все нормализованные номера счетов из ячейки Посылки ('0671' -> {'671'})."""
+    if val is None:
+        return set()
+    if isinstance(val, float) and val.is_integer():
+        return {str(int(val))}
+    if isinstance(val, int):
+        return {str(val)}
+    s = str(val).strip()
+    if not s:
+        return set()
+    if s.endswith(".0") and s[:-2].strip().isdigit():
+        return {s[:-2].strip().lstrip("0") or "0"}
+    return {(n.lstrip("0") or "0") for n in re.findall(r'\d+', s)}
+
+
 def _extract_int_qty(val):
     """Извлекает основное целое число количества (например из '56.' -> 56, из '5(6.)' -> 5)."""
     if val is None:
@@ -127,23 +158,49 @@ def _extract_int_qty(val):
 
 
 def _parse_invoice_list(val: str) -> list:
-    """Разбирает графу '№№ счетов' (например '25750' или '23162, 23942') в список номеров."""
+    """Разбирает графу '№№ счетов' ('25750', '0671' или '23162, 23942') в список номеров без ведущих нулей."""
     s = (val or "").strip()
     if not s:
         return []
     if not re.match(r'^\d+(?:[\s,;]+\d+)*$', s):
         return []
-    return re.findall(r'\d+', s)
+    return [(n.lstrip("0") or "0") for n in re.findall(r'\d+', s)]
 
 
 def _normalize_fio(name: str) -> str:
-    """Нормализует ФИО: убирает (чл), знаки препинания, переводит в нижний регистр и ё -> е."""
+    """Нормализует ФИО: убирает (чл), заменяет дефисы/пунктуацию на пробелы, нижний регистр, ё -> е."""
     s = (name or "").strip()
     s = CH_L_PATTERN.sub("", s)
     s = s.lower().replace("ё", "е")
-    s = re.sub(r'[^а-яa-z\-\s]', ' ', s)
+    s = re.sub(r'[^а-яa-z\s]', ' ', s)
     s = re.sub(r'\s+', ' ', s).strip()
     return s
+
+
+def _fio_match_level(cand_fio: str, rec_fio: str) -> int:
+    """
+    Оценивает совпадение нормализованных ФИО:
+    3 - полное совпадение ФИО (или все слова rec_fio присутствуют в строке Посылки)
+    2 - совпадение Фамилия + Имя (в том числе при приписках вроде '(СДЭК)' или перестановке слов)
+    1 - совпадение фамилии (допускается только при точном совпадении номера счёта Сч/Н)
+    0 - нет совпадения
+    """
+    if not cand_fio or not rec_fio:
+        return 0
+    if cand_fio == rec_fio:
+        return 3
+    c_words = cand_fio.split()
+    r_words = rec_fio.split()
+    c_set = set(c_words)
+    r_set = set(r_words)
+    if len(r_words) >= 2 and r_set.issubset(c_set):
+        return 3
+    if len(r_words) >= 2 and len(c_words) >= 2:
+        if c_words[:2] == r_words[:2] or (r_words[0] in c_set and r_words[1] in c_set):
+            return 2
+    if r_words and r_words[0] in c_set:
+        return 1
+    return 0
 
 
 def _is_private_person(name: str) -> bool:
@@ -285,7 +342,7 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
 
         if len(parts) < 3:
             m_space4 = re.match(
-                r'^(.+?)\s+(\d{3,8})\s+(\d{3,8}(?:\s*,\s*\d{3,8})*)\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$',
+                r'^(.+?)\s+(\d{3,8})\s+(\d{1,8}(?:\s*,\s*\d{1,8})*)\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$',
                 line.strip()
             )
             if m_space4:
@@ -320,7 +377,7 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
             i_sn = num_indices[2]
             ps = parts[i_ps]
             doc_num = parts[i_doc]
-            schn = parts[i_sn]
+            schn = _norm_schn(parts[i_sn]) or parts[i_sn]
             qty = int(parts[num_indices[3]]) if len(num_indices) >= 4 else None
             client = " ".join(parts[:i_ps]).strip() if i_ps > 1 else parts[0]
 
@@ -404,8 +461,8 @@ def apply_filial_shipment_to_posylka(
     Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
     СТРОГО в блоке 'филиал' (не трогая 'Печатные платы'):
     - для 'Отгрузка клиенту из филиала': по (PS + Сч/Н + Кол-во + Дата), включая сборные отгрузки;
-    - для 'Документы реализации' (частные лица): строго по (ФИО + Сч/Н + Дата), если счёт указан,
-      либо по (ФИО + Дата), если графа счёта пустая/отсутствует.
+    - для 'Документы реализации' (частные лица): по (ФИО + Сч/Н) без зависимости от ведущих нулей
+      (например '0671' == '671', '0056' == '56'), дефисов и приписок в Посылке.
     Проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
     после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
@@ -444,7 +501,8 @@ def apply_filial_shipment_to_posylka(
         for r in range(2, ws.max_row + 1):
             c1_raw = str(ws.cell(row=r, column=1).value or "").strip()
             c1_str = c1_raw.lower()
-            c4_str = str(ws.cell(row=r, column=4).value or "").upper()
+            c4_raw = ws.cell(row=r, column=4).value
+            c4_str = str(c4_raw or "").upper()
             c5_str = str(ws.cell(row=r, column=5).value or "").upper()
 
             if "ОТПРАВКА" in c4_str or "ОТПРАВКА" in c5_str:
@@ -467,8 +525,11 @@ def apply_filial_shipment_to_posylka(
                 continue
 
             c_ps = _clean_digits(ws.cell(row=r, column=2).value)
-            c_sn = _clean_digits(ws.cell(row=r, column=4).value)
-            if not c_ps:
+            c_sn_set = _extract_schn_set(c4_raw)
+            c_sn_norm = _norm_schn(c4_raw) or (next(iter(c_sn_set)) if c_sn_set else "")
+
+            # Для стандартного режима нужен PS, а для ЧЛ достаточно Фирмы и Сч/Н (даже если PS буквенный или пустой)
+            if not c_ps and not (c1_raw and c_sn_set):
                 continue
 
             curr_rn = ws.cell(row=r, column=12).value
@@ -480,7 +541,8 @@ def apply_filial_shipment_to_posylka(
             filial_candidates.append({
                 "row": r,
                 "ps": c_ps,
-                "schn": c_sn,
+                "schn": c_sn_norm,
+                "schn_set": c_sn_set,
                 "firm_raw": c1_raw,
                 "firm_fio": _normalize_fio(c1_raw),
                 "firm_is_private": _is_private_person(c1_raw),
@@ -525,7 +587,7 @@ def apply_filial_shipment_to_posylka(
         # 2А. Стандартный режим: PS + Сч/Н + Кол-во + Дата
         for rec in ps_records:
             rec_ps = rec["ps"]
-            rec_sn = rec["schn"]
+            rec_sn_norm = _norm_schn(rec["schn"]) or rec["schn"]
             rec_qty = rec.get("qty")
             rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
 
@@ -536,7 +598,7 @@ def apply_filial_shipment_to_posylka(
 
             same_key = [
                 c for c in filial_candidates
-                if not c["used"] and c["schn"] and c["ps"] == rec_ps and c["schn"] == rec_sn and date_ok(c)
+                if not c["used"] and c["ps"] and c["ps"] == rec_ps and rec_sn_norm in c["schn_set"] and date_ok(c)
             ]
             open_same_key = [c for c in same_key if not c["has_rn"]]
 
@@ -598,33 +660,35 @@ def apply_filial_shipment_to_posylka(
             rec_fio = rec.get("fio_key") or _normalize_fio(rec.get("client", ""))
             rec_words = rec_fio.split()
             rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
-            rec_schn_set = set(rec.get("schn_list") or [])
+            rec_schn_set = {(_norm_schn(s) or s) for s in (rec.get("schn_list") or []) if s}
 
             def date_ok_fio(cand):
                 if rec_date and cand["block_date"] and cand["block_date"] > rec_date:
                     return False
                 return True
 
-            def fio_match_level(cand):
-                c_words = cand["firm_fio"].split()
-                if cand["firm_fio"] == rec_fio:
-                    return 3
-                if len(rec_words) >= 2 and len(c_words) >= 2 and c_words[:2] == rec_words[:2]:
-                    return 2
-                if rec_words and c_words and c_words[0] == rec_words[0]:
-                    return 1
-                return 0
-
             if rec_schn_set:
-                # Точный режим с графой '№№ счетов': ищем строго по Сч/Н + фамилия/ФИО (ЧЛ)
-                matched_cands = [
+                # 1. Ищем строго по Сч/Н (без ведущих нулей) + совпадение фамилии/ФИО
+                matched_by_date = [
                     c for c in filial_candidates
                     if not c["used"]
-                    and c["firm_is_private"]
-                    and c["schn"] in rec_schn_set
+                    and bool(c["schn_set"] & rec_schn_set)
                     and date_ok_fio(c)
-                    and fio_match_level(c) >= 1
+                    and _fio_match_level(c["firm_fio"], rec_fio) >= 1
                 ]
+
+                # 2. Если с проверкой даты пусто, пробуем без жёсткой отсечки по дате
+                # (на случай, когда р/н выписали заранее или в шапке Посылки опечатка в дате)
+                if matched_by_date:
+                    matched_cands = matched_by_date
+                else:
+                    matched_cands = [
+                        c for c in filial_candidates
+                        if not c["used"]
+                        and bool(c["schn_set"] & rec_schn_set)
+                        and _fio_match_level(c["firm_fio"], rec_fio) >= 1
+                    ]
+
                 open_cands = [c for c in matched_cands if not c["has_rn"]]
 
                 if open_cands:
@@ -642,26 +706,33 @@ def apply_filial_shipment_to_posylka(
                             c["schn"] for c in filial_candidates
                             if not c["used"]
                             and not c["has_rn"]
-                            and c["firm_is_private"]
-                            and date_ok_fio(c)
-                            and fio_match_level(c) >= 2
+                            and _fio_match_level(c["firm_fio"], rec_fio) >= 2
                             and c["schn"]
                         })
-                        note = f" (в Посылке открыты другие Сч/Н: {', '.join(other_open)})" if other_open else ""
+                        same_schn_other_firm = sorted({
+                            c["firm_raw"] for c in filial_candidates
+                            if bool(c["schn_set"] & rec_schn_set) and c["firm_raw"]
+                        })
+                        if same_schn_other_firm:
+                            note = f" (Сч/Н есть в Посылке на имя: {', '.join(same_schn_other_firm[:2])})"
+                        elif other_open:
+                            note = f" (в Посылке открыты другие Сч/Н: {', '.join(other_open[:4])})"
+                        else:
+                            note = " (нет в блоке «филиал» Посылки)"
                         not_found.append({
                             **rec,
                             "rn_text": f"{rec['rn_text']}{note}"
                         })
             else:
-                # Фоллбэк без графы счёта: ищем по полному ФИО или Фамилия + Имя
+                # Фоллбэк без графы счёта: ищем по полному ФИО или Фамилия + Имя (строго по строкам ЧЛ)
                 matched_cands = [
                     c for c in filial_candidates
-                    if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and fio_match_level(c) == 3
+                    if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and _fio_match_level(c["firm_fio"], rec_fio) == 3
                 ]
                 if not matched_cands and len(rec_words) >= 2:
                     matched_cands = [
                         c for c in filial_candidates
-                        if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and fio_match_level(c) >= 2
+                        if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and _fio_match_level(c["firm_fio"], rec_fio) >= 2
                     ]
 
                 open_cands = [c for c in matched_cands if not c["has_rn"]]
