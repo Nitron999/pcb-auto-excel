@@ -15,9 +15,10 @@ FONT_DATA_RED = Font(name='Tahoma', size=16, bold=True, color='FF0000')
 FONT_DATA_BLUE = Font(name='Tahoma', size=16, bold=True, color='0000FF')
 FONT_FILIAL_HDR = Font(name='Tahoma', size=18, bold=True, color='FFFFFF')
 
-FILL_SAMOVYVOZ = PatternFill(start_color='FFFFC000', end_color='FFFFC000', fill_type='solid')  # Оранжевый #FFC000
-FILL_OTK = PatternFill(start_color='FFFF99CC', end_color='FFFF99CC', fill_type='solid')        # Розовый #FF99CC
-FILL_FILIAL = PatternFill(start_color='FFFF0000', end_color='FFFF0000', fill_type='solid')     # Красный #FF0000
+FILL_SAMOVYVOZ_FILIAL = PatternFill(start_color='FFFFC000', end_color='FFFFC000', fill_type='solid')  # Оранжевый #FFC000
+FILL_SAMOVYVOZ_PP = PatternFill(start_color='FFFF99CC', end_color='FFFF99CC', fill_type='solid')      # Розовый #FF99CC
+FILL_FILIAL = PatternFill(start_color='FFFF0000', end_color='FFFF0000', fill_type='solid')            # Красный #FF0000
+NO_FILL = PatternFill(fill_type=None)
 
 THICK_SIDE = Side(style='thick')
 THICK_BORDER = Border(left=THICK_SIDE, right=THICK_SIDE, top=THICK_SIDE, bottom=THICK_SIDE)
@@ -54,8 +55,9 @@ def _safe_overwrite_target(tmp_out_path, output_path):
         )
 
 
-def write_styled_row(ws, row_idx, row_dict):
-    is_samovyvoz = (row_dict.get('Доставка') == 'Самовывоз')
+def write_styled_row(ws, row_idx, row_dict, is_plates=False):
+    d_val_raw = str(row_dict.get('Доставка') or '').strip()
+    is_samovyvoz = (d_val_raw == 'Самовывоз')
     ws.row_dimensions[row_idx].height = 28
 
     for c_idx, col_name in enumerate(COLS_ORDER, start=1):
@@ -65,7 +67,9 @@ def write_styled_row(ws, row_idx, row_dict):
         cell.border = THICK_BORDER
 
         if is_samovyvoz:
-            cell.fill = FILL_SAMOVYVOZ
+            cell.fill = FILL_SAMOVYVOZ_PP if is_plates else FILL_SAMOVYVOZ_FILIAL
+        else:
+            cell.fill = NO_FILL
 
         if c_idx == 1:  # Фирма
             cell.font = FONT_FIRM
@@ -79,15 +83,13 @@ def write_styled_row(ws, row_idx, row_dict):
                     cell.value = str(val).zfill(4)
             elif c_idx == 7:  # Отгрузить!
                 cell.font = FONT_DATA_RED
-            elif c_idx == 8:  # Этикетка
+            elif c_idx == 8:  # Этикетка (ОТК — синий шрифт, без отдельной заливки)
                 if val and 'ОТК' in str(val):
                     cell.font = FONT_DATA_BLUE
-                    cell.fill = FILL_OTK
                 else:
                     cell.font = FONT_DATA_BLACK
             elif c_idx == 11:  # Доставка
-                d_val = str(val).strip() if val else ''
-                cell.font = FONT_DATA_RED if d_val in ['ДМ', 'К', 'Самовывоз'] else FONT_DATA_BLACK
+                cell.font = FONT_DATA_RED if d_val_raw in ['ДМ', 'К', 'Самовывоз'] else FONT_DATA_BLACK
             else:
                 cell.font = FONT_DATA_BLACK
 
@@ -154,9 +156,9 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
 
             curr_r = last_hdr_row + 2  # 1 пустая строка после заголовка
 
-            # 2. Записываем платы
+            # 2. Записываем платы (ОТК без заливки, Самовывоз — розовый #FF99CC)
             for p_row in sorted_plates:
-                write_styled_row(ws, curr_r, p_row)
+                write_styled_row(ws, curr_r, p_row, is_plates=True)
                 curr_r += 1
 
             if sorted_filial:
@@ -173,9 +175,9 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
 
                 curr_r += 2  # 1 пустая строка после плашки филиал
 
-                # 4. Записываем филиал
+                # 4. Записываем филиал (Самовывоз — оранжевый #FFC000)
                 for f_row in sorted_filial:
-                    write_styled_row(ws, curr_r, f_row)
+                    write_styled_row(ws, curr_r, f_row, is_plates=False)
                     curr_r += 1
 
             wb.save(tmp_out)
@@ -186,7 +188,9 @@ def export_to_excel(df, output_path, row_statuses, make_backup=True, backup_dir=
             ws.title = "Посылка"
             ws.append(COLS_ORDER)
             for idx, row_series in df.iterrows():
-                write_styled_row(ws, idx + 2, row_series.to_dict())
+                row_d = row_series.to_dict()
+                is_pp = bool(str(row_d.get('Счет пп   ') or '').strip()) or ('ОТК' in str(row_d.get('Этикетка') or ''))
+                write_styled_row(ws, idx + 2, row_d, is_plates=is_pp)
             wb.save(tmp_out)
             wb.close()
 
