@@ -23,6 +23,7 @@ ORG_STOPWORDS = {
     "лаборатория", "автоматизация", "автоматика", "сервис", "пром",
     "торг", "трейд", "платы", "компонент", "плюс", "рус", "система",
     "системы", "прибор", "электро", "техно", "инновация", "сенсор",
+    "предприятие", "электроника", "автомотив",
 }
 ORG_SUBSTRINGS = ("сертиф", "печатн")
 CH_L_PATTERN = re.compile(
@@ -123,6 +124,16 @@ def _extract_int_qty(val):
     s = str(val).replace("\xa0", "").replace(" ", "").strip()
     m = re.match(r'^(\d+)', s)
     return int(m.group(1)) if m else None
+
+
+def _parse_invoice_list(val: str) -> list:
+    """Разбирает графу '№№ счетов' (например '25750' или '23162, 23942') в список номеров."""
+    s = (val or "").strip()
+    if not s:
+        return []
+    if not re.match(r'^\d+(?:[\s,;]+\d+)*$', s):
+        return []
+    return re.findall(r'\d+', s)
 
 
 def _normalize_fio(name: str) -> str:
@@ -231,12 +242,15 @@ def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
 
 def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bool = True):
     """
-    Автоматически распознаёт ОБА формата таблиц из Elekon:
+    Автоматически распознаёт форматы таблиц из Elekon:
     1) 'Отгрузка клиенту из филиала':
        [чекбокс] | Клиент | PS | Номер документа | Сч/Н | Количество | Дата операции
-    2) 'Документы реализации':
+    2) 'Документы реализации' с графой счёта:
+       [чекбокс] | Клиент | Номер | №№ счетов | Дата
+       -> берутся ТОЛЬКО частные лица (ФИО), привязка по ФИО + Сч/Н + Дата.
+    3) 'Документы реализации' без графы счёта:
        [чекбокс] | Клиент | Номер | Дата
-       -> из этого формата берутся ТОЛЬКО частные лица (ФИО), юрлица и ИП пропускаются.
+       -> берутся ТОЛЬКО частные лица (ФИО), привязка по ФИО + Дата.
     """
     records = []
     skipped_by_date = 0
@@ -252,6 +266,7 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
         if (
             "номер докумен" in low
             or "дата операции" in low
+            or "№№ счетов" in low
             or ("клиент" in low and "счета" in low)
             or ("клиент" in low and "номер" in low and "дата" in low)
         ):
@@ -269,11 +284,18 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
                 parts.pop(0)
 
         if len(parts) < 3:
-            m_space = re.match(r'^(.+?)\s+(\d{3,8})\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$', line.strip())
-            if m_space:
-                parts = [m_space.group(1).strip(), m_space.group(2), m_space.group(3)]
+            m_space4 = re.match(
+                r'^(.+?)\s+(\d{3,8})\s+(\d{3,8}(?:\s*,\s*\d{3,8})*)\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$',
+                line.strip()
+            )
+            if m_space4:
+                parts = [m_space4.group(1).strip(), m_space4.group(2), m_space4.group(3), m_space4.group(4)]
             else:
-                continue
+                m_space3 = re.match(r'^(.+?)\s+(\d{3,8})\s+(\d{2}\.\d{2}\.\d{2,4})(?:\s+.*)?$', line.strip())
+                if m_space3:
+                    parts = [m_space3.group(1).strip(), m_space3.group(2), m_space3.group(3)]
+                else:
+                    continue
 
         op_date_full = ""
         date_idx = -1
@@ -319,11 +341,35 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
             })
             continue
 
-        # РЕЖИМ 2: Таблица 'Документы реализации' (Клиент, Номер, Дата) -> ТОЛЬКО частные лица (ФИО)
+        # РЕЖИМ 2А: 'Документы реализации' с графой '№№ счетов': Клиент | Номер | №№ счетов | Дата -> ТОЛЬКО ЧЛ
+        if date_idx >= 3 and re.match(r'^\d+$', parts[date_idx - 2]):
+            inv_raw = parts[date_idx - 1]
+            inv_list = _parse_invoice_list(inv_raw)
+            if inv_list or inv_raw == "":
+                doc_num = parts[date_idx - 2]
+                client = " ".join(p for p in parts[:date_idx - 2] if p).strip()
+                if client and doc_num and _is_private_person(client):
+                    doc_date = op_date_full or target_date or datetime.now().strftime("%d.%m.%Y")
+                    records.append({
+                        "match_mode": "fio",
+                        "client": client,
+                        "fio_key": _normalize_fio(client),
+                        "ps": "ЧЛ (ФИО+Сч)" if inv_list else "ЧЛ (ФИО)",
+                        "doc_num": doc_num,
+                        "schn": ", ".join(inv_list) if inv_list else "—",
+                        "schn_list": inv_list,
+                        "qty": None,
+                        "date": doc_date,
+                        "date_obj": parse_date_obj(doc_date),
+                        "rn_text": f"р/н {doc_num} от {to_short_date(doc_date)}г"
+                    })
+                continue
+
+        # РЕЖИМ 2Б: 'Документы реализации' без графы счёта: Клиент | Номер | Дата -> ТОЛЬКО ЧЛ
         if len(num_indices) == 1 and date_idx >= 2:
             i_doc = num_indices[0]
             doc_num = parts[i_doc]
-            client = " ".join(parts[:i_doc]).strip()
+            client = " ".join(p for p in parts[:i_doc] if p).strip()
             if not client or not doc_num:
                 continue
             if not _is_private_person(client):
@@ -337,6 +383,7 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
                 "ps": "ЧЛ (ФИО)",
                 "doc_num": doc_num,
                 "schn": "—",
+                "schn_list": [],
                 "qty": None,
                 "date": doc_date,
                 "date_obj": parse_date_obj(doc_date),
@@ -357,7 +404,8 @@ def apply_filial_shipment_to_posylka(
     Обрабатывает Посылку во временной локальной копии, находит незакрытые строки
     СТРОГО в блоке 'филиал' (не трогая 'Печатные платы'):
     - для 'Отгрузка клиенту из филиала': по (PS + Сч/Н + Кол-во + Дата), включая сборные отгрузки;
-    - для 'Документы реализации' (частные лица): по нормализованному ФИО + Дата (строго по строкам ЧЛ).
+    - для 'Документы реализации' (частные лица): строго по (ФИО + Сч/Н + Дата), если счёт указан,
+      либо по (ФИО + Дата), если графа счёта пустая/отсутствует.
     Проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
     после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
@@ -468,7 +516,10 @@ def apply_filial_shipment_to_posylka(
         ps_records = [r for r in records if r.get("match_mode") != "fio"]
         fio_records = sorted(
             [r for r in records if r.get("match_mode") == "fio"],
-            key=lambda x: (x.get("date_obj") or datetime.min.date(), int(x["doc_num"]) if str(x.get("doc_num", "")).isdigit() else 0)
+            key=lambda x: (
+                x.get("date_obj") or datetime.min.date(),
+                int(x["doc_num"]) if str(x.get("doc_num", "")).isdigit() else 0
+            )
         )
 
         # 2А. Стандартный режим: PS + Сч/Н + Кол-во + Дата
@@ -542,57 +593,99 @@ def apply_filial_shipment_to_posylka(
                         "rn_text": f"{rec['rn_text']}{qty_note}"
                     })
 
-        # 2Б. Режим 'Документы реализации': ТОЛЬКО частные лица (ФИО + Дата)
+        # 2Б. Режим 'Документы реализации': ТОЛЬКО частные лица (ФИО + Сч/Н + Дата)
         for rec in fio_records:
             rec_fio = rec.get("fio_key") or _normalize_fio(rec.get("client", ""))
             rec_words = rec_fio.split()
             rec_date = rec.get("date_obj") or parse_date_obj(rec.get("date", ""))
+            rec_schn_set = set(rec.get("schn_list") or [])
 
             def date_ok_fio(cand):
                 if rec_date and cand["block_date"] and cand["block_date"] > rec_date:
                     return False
                 return True
 
-            # Приоритет 1: точное совпадение полного ФИО (строго по строкам ЧЛ)
-            matched_cands = [
-                c for c in filial_candidates
-                if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and c["firm_fio"] == rec_fio
-            ]
+            def fio_match_level(cand):
+                c_words = cand["firm_fio"].split()
+                if cand["firm_fio"] == rec_fio:
+                    return 3
+                if len(rec_words) >= 2 and len(c_words) >= 2 and c_words[:2] == rec_words[:2]:
+                    return 2
+                if rec_words and c_words and c_words[0] == rec_words[0]:
+                    return 1
+                return 0
 
-            # Приоритет 2: совпадение по Фамилия + Имя (если в Посылке указано без отчества)
-            if not matched_cands and len(rec_words) >= 2:
+            if rec_schn_set:
+                # Точный режим с графой '№№ счетов': ищем строго по Сч/Н + фамилия/ФИО (ЧЛ)
                 matched_cands = [
                     c for c in filial_candidates
                     if not c["used"]
                     and c["firm_is_private"]
+                    and c["schn"] in rec_schn_set
                     and date_ok_fio(c)
-                    and len(c["firm_fio"].split()) >= 2
-                    and c["firm_fio"].split()[:2] == rec_words[:2]
+                    and fio_match_level(c) >= 1
                 ]
+                open_cands = [c for c in matched_cands if not c["has_rn"]]
 
-            open_cands = [c for c in matched_cands if not c["has_rn"]]
-
-            if open_cands:
-                # Берём самый свежий открытый заказ (и все его строки с тем же Сч/Н)
-                anchor = open_cands[0]
-                if anchor["schn"]:
-                    chosen_group = [c for c in open_cands if c["schn"] == anchor["schn"]]
+                if open_cands:
+                    for c in open_cands:
+                        mark_row(c, rec["rn_text"])
+                        updated_rows += 1
                 else:
-                    chosen_group = [anchor]
-
-                for c in chosen_group:
-                    mark_row(c, rec["rn_text"])
-                    updated_rows += 1
-            else:
-                closed_cands = [c for c in matched_cands if c["has_rn"]]
-                if closed_cands:
-                    anchor = closed_cands[0]
-                    for c in closed_cands:
-                        if not anchor["schn"] or c["schn"] == anchor["schn"]:
+                    closed_cands = [c for c in matched_cands if c["has_rn"]]
+                    if closed_cands:
+                        for c in closed_cands:
                             c["used"] = True
-                    already_had_rn += 1
+                        already_had_rn += 1
+                    else:
+                        other_open = sorted({
+                            c["schn"] for c in filial_candidates
+                            if not c["used"]
+                            and not c["has_rn"]
+                            and c["firm_is_private"]
+                            and date_ok_fio(c)
+                            and fio_match_level(c) >= 2
+                            and c["schn"]
+                        })
+                        note = f" (в Посылке открыты другие Сч/Н: {', '.join(other_open)})" if other_open else ""
+                        not_found.append({
+                            **rec,
+                            "rn_text": f"{rec['rn_text']}{note}"
+                        })
+            else:
+                # Фоллбэк без графы счёта: ищем по полному ФИО или Фамилия + Имя
+                matched_cands = [
+                    c for c in filial_candidates
+                    if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and fio_match_level(c) == 3
+                ]
+                if not matched_cands and len(rec_words) >= 2:
+                    matched_cands = [
+                        c for c in filial_candidates
+                        if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and fio_match_level(c) >= 2
+                    ]
+
+                open_cands = [c for c in matched_cands if not c["has_rn"]]
+
+                if open_cands:
+                    anchor = open_cands[0]
+                    if anchor["schn"]:
+                        chosen_group = [c for c in open_cands if c["schn"] == anchor["schn"]]
+                    else:
+                        chosen_group = [anchor]
+
+                    for c in chosen_group:
+                        mark_row(c, rec["rn_text"])
+                        updated_rows += 1
                 else:
-                    not_found.append(rec)
+                    closed_cands = [c for c in matched_cands if c["has_rn"]]
+                    if closed_cands:
+                        anchor = closed_cands[0]
+                        for c in closed_cands:
+                            if not anchor["schn"] or c["schn"] == anchor["schn"]:
+                                c["used"] = True
+                        already_had_rn += 1
+                    else:
+                        not_found.append(rec)
 
         wb.save(tmp_out)
         wb.close()
