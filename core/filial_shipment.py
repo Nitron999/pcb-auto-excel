@@ -16,14 +16,19 @@ THICK_BORDER = Border(left=THICK_SIDE, right=THICK_SIDE, top=THICK_SIDE, bottom=
 ALIGN_CENTER = Alignment(horizontal='center', vertical='center')
 
 ORG_STOPWORDS = {
-    "ооо", "оао", "зао", "пао", "ао", "ип", "нпп", "нпо", "нии", "цнии",
-    "фгуп", "фгбу", "фгаоу", "гуп", "муп", "гбу", "кб", "скб", "окб",
-    "гк", "тк", "тпк", "мпотк", "пп", "завод", "фирма", "компания",
-    "группа", "групп", "центр", "институт", "университет", "академия",
-    "лаборатория", "автоматизация", "автоматика", "сервис", "пром",
-    "торг", "трейд", "платы", "компонент", "плюс", "рус", "система",
-    "системы", "прибор", "электро", "техно", "инновация", "сенсор",
-    "предприятие", "электроника", "автомотив",
+    "ооо", "оао", "зао", "пао", "ао", "ип", "нпп", "нпо", "нпф", "нпц",
+    "нии", "цнии", "фгуп", "фгбу", "фгаоу", "гуп", "муп", "гбу", "кб",
+    "скб", "окб", "гк", "тк", "тпк", "мпотк", "пп", "завод", "фирма",
+    "компания", "группа", "групп", "центр", "институт", "университет",
+    "академия", "лаборатория", "автоматизация", "автоматика", "сервис",
+    "пром", "торг", "трейд", "платы", "компонент", "плюс", "рус",
+    "система", "системы", "прибор", "электро", "техно", "инновация",
+    "сенсор", "предприятие", "электроника", "автомотив", "технологии",
+    "разработок",
+}
+LEGAL_FORM_WORDS = {
+    "ооо", "оао", "зао", "пао", "ао", "ип", "нпп", "нпо", "нпф", "нпц",
+    "нии", "цнии", "фгуп", "фгбу", "фгаоу", "гуп", "муп", "гбу",
 }
 ORG_SUBSTRINGS = ("сертиф", "печатн")
 CH_L_PATTERN = re.compile(
@@ -168,9 +173,10 @@ def _parse_invoice_list(val: str) -> list:
 
 
 def _normalize_fio(name: str) -> str:
-    """Нормализует ФИО: убирает (чл), заменяет дефисы/пунктуацию на пробелы, нижний регистр, ё -> е."""
+    """Нормализует ФИО: убирает любые примечания в скобках (МСК), (Москва), (чл), (ПП) и т.п., ё -> е."""
     s = (name or "").strip()
-    s = CH_L_PATTERN.sub("", s)
+    s = re.sub(r'\([^)]*\)', ' ', s)
+    s = re.sub(r'\([^)]*$', ' ', s)
     s = s.lower().replace("ё", "е")
     s = re.sub(r'[^а-яa-z\s]', ' ', s)
     s = re.sub(r'\s+', ' ', s).strip()
@@ -181,7 +187,7 @@ def _fio_match_level(cand_fio: str, rec_fio: str) -> int:
     """
     Оценивает совпадение нормализованных ФИО:
     3 - полное совпадение ФИО (или все слова rec_fio присутствуют в строке Посылки)
-    2 - совпадение Фамилия + Имя (в том числе при приписках вроде '(СДЭК)' или перестановке слов)
+    2 - совпадение Фамилия + Имя
     1 - совпадение фамилии (допускается только при точном совпадении номера счёта Сч/Н)
     0 - нет совпадения
     """
@@ -206,46 +212,57 @@ def _fio_match_level(cand_fio: str, rec_fio: str) -> int:
 def _is_private_person(name: str) -> bool:
     """
     Определяет, является ли строка в колонке 'Клиент' частным лицом (ФИО).
-    Исключает ООО/АО/ПАО/ЗАО/ИП/НПП/ПП и любые организации.
+    Допускает примечания в скобках после ФИО вроде (МСК), (Москва), (чл), (ПП), (СДЭК),
+    но жёстко исключает ООО/АО/ПАО/ЗАО/ИП/НПП/ФГБУ и любые организации.
     """
     if not name or not name.strip():
         return False
     raw = name.strip()
-    low = raw.lower().replace("ё", "е")
 
-    # Запрещаем кавычки и цифры (признак юрлиц)
-    if re.search(r'["«»\d]', raw):
+    paren_parts = re.findall(r'\(([^)]*)\)', raw)
+    base_part = re.sub(r'\([^)]*\)', ' ', raw)
+    base_part = re.sub(r'\([^)]*$', ' ', base_part).strip(" .,\t")
+
+    if not base_part:
+        return False
+
+    base_low = base_part.lower().replace("ё", "е")
+
+    # В основном имени ЧЛ не бывает кавычек и цифр
+    if re.search(r'["«»\d]', base_part):
         return False
 
     for sub in ORG_SUBSTRINGS:
-        if sub in low:
+        if sub in base_low:
             return False
 
-    tokens_all = re.findall(r'[а-яa-z]+', low)
-    if any(t in ORG_STOPWORDS for t in tokens_all):
+    base_tokens = re.findall(r'[а-яa-z]+', base_low)
+    if any(t in ORG_STOPWORDS for t in base_tokens):
         return False
+
+    # В скобках у ЧЛ не может быть правовой формы юрлица (ООО, АО, ИП, ФГБУ, НПП и т.п.)
+    for p in paren_parts:
+        p_low = p.lower().replace("ё", "е")
+        p_tokens = re.findall(r'[а-яa-z]+', p_low)
+        if any(t in LEGAL_FORM_WORDS for t in p_tokens):
+            return False
 
     has_chl_tag = bool(CH_L_PATTERN.search(raw))
-    cleaned = CH_L_PATTERN.sub("", raw).strip(" .,\t")
-
-    # Если после удаления (чл) остались другие скобки — это организация/примечание
-    if "(" in cleaned or ")" in cleaned:
-        return False
 
     # Фамилия + инициалы (например "Иванов И.И." или "Иванов И. И.")
-    if re.match(r'^[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)?\s+[А-ЯЁа-яё]\.\s*[А-ЯЁа-яё]\.?$', cleaned):
+    if re.match(r'^[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)?\s+[А-ЯЁа-яё]\.\s*[А-ЯЁа-яё]\.?$', base_part):
         return True
 
-    words = [w.strip(".,") for w in cleaned.split() if w.strip(".,")]
+    words = [w.strip(".,") for w in base_part.split() if w.strip(".,")]
     if not words:
         return False
 
-    # Все слова должны быть на кириллице (допускается дефис в двойной фамилии)
+    # Все слова в ФИО должны быть на кириллице (допускается дефис в двойной фамилии)
     for w in words:
         if not re.match(r'^[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)?$', w):
             return False
 
-    # Явная пометка (чл) + 2–3 кириллических слова
+    # Явная пометка (чл)/(фл) + 2–3 кириллических слова
     if has_chl_tag and 2 <= len(words) <= 3:
         return True
 
@@ -256,6 +273,43 @@ def _is_private_person(name: str) -> bool:
             return True
 
     return False
+
+
+def _split_elekon_lines(raw_text: str) -> list:
+    """
+    Разбивает вставленный текст на строки.
+    Если при вставке через Ctrl+V переносы строк пропали и строки склеились
+    после даты ('09.12.2026Алмаз-Фазотрон' или 'ДатаКожухов'), аккуратно разделяет их.
+    """
+    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out_lines = []
+    for raw_ln in text.split("\n"):
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        # Если в начале строки приклеилась шапка к первой записи
+        ln = re.sub(
+            r'^\s*Клиент\b.*?(?:Дата\s+операции|Дата)\s*(?=[А-ЯЁA-Z✓☑☐])',
+            '',
+            ln,
+            flags=re.IGNORECASE
+        ).strip()
+        if not ln:
+            continue
+        date_matches = list(re.finditer(r'\d{2}\.\d{2}\.\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?', ln))
+        if len(date_matches) > 1:
+            start = 0
+            for m in date_matches:
+                chunk = ln[start:m.end()].strip()
+                if chunk:
+                    out_lines.append(chunk)
+                start = m.end()
+            tail = ln[start:].strip()
+            if tail:
+                out_lines.append(tail)
+        else:
+            out_lines.append(ln)
+    return out_lines
 
 
 def _find_exact_subset(candidates: list, target_qty: int, qty_field: str):
@@ -304,7 +358,8 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
        [чекбокс] | Клиент | PS | Номер документа | Сч/Н | Количество | Дата операции
     2) 'Документы реализации' с графой счёта:
        [чекбокс] | Клиент | Номер | №№ счетов | Дата
-       -> берутся ТОЛЬКО частные лица (ФИО), привязка по ФИО + Сч/Н + Дата.
+       -> берутся ТОЛЬКО частные лица (ФИО, включая пометки в скобках вроде (МСК), (Москва), (ПП)),
+          привязка по ФИО + Сч/Н + Дата.
     3) 'Документы реализации' без графы счёта:
        [чекбокс] | Клиент | Номер | Дата
        -> берутся ТОЛЬКО частные лица (ФИО), привязка по ФИО + Дата.
@@ -316,7 +371,7 @@ def parse_elekon_table(raw_text: str, filter_date: str = "", use_date_filter: bo
     if not raw_text or not raw_text.strip():
         return records, skipped_by_date
 
-    lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    lines = _split_elekon_lines(raw_text)
 
     for line in lines:
         low = line.lower()
@@ -462,7 +517,7 @@ def apply_filial_shipment_to_posylka(
     СТРОГО в блоке 'филиал' (не трогая 'Печатные платы'):
     - для 'Отгрузка клиенту из филиала': по (PS + Сч/Н + Кол-во + Дата), включая сборные отгрузки;
     - для 'Документы реализации' (частные лица): по (ФИО + Сч/Н) без зависимости от ведущих нулей
-      (например '0671' == '671', '0056' == '56'), дефисов и приписок в Посылке.
+      (например '0671' == '671', '0056' == '56'), скобок вроде (МСК)/(Москва)/(ПП) и дефисов.
     Проставляет 'р/н ... от ДД.ММ.ГГг' и закрашивает строки (#FFC000),
     после чего записывает прямо в output_path (по умолчанию — прямо в исходную Посылку).
     """
@@ -528,7 +583,7 @@ def apply_filial_shipment_to_posylka(
             c_sn_set = _extract_schn_set(c4_raw)
             c_sn_norm = _norm_schn(c4_raw) or (next(iter(c_sn_set)) if c_sn_set else "")
 
-            # Для стандартного режима нужен PS, а для ЧЛ достаточно Фирмы и Сч/Н (даже если PS буквенный или пустой)
+            # Для стандартного режима нужен PS, а для ЧЛ достаточно Фирмы и Сч/Н
             if not c_ps and not (c1_raw and c_sn_set):
                 continue
 
@@ -668,7 +723,6 @@ def apply_filial_shipment_to_posylka(
                 return True
 
             if rec_schn_set:
-                # 1. Ищем строго по Сч/Н (без ведущих нулей) + совпадение фамилии/ФИО
                 matched_by_date = [
                     c for c in filial_candidates
                     if not c["used"]
@@ -677,8 +731,6 @@ def apply_filial_shipment_to_posylka(
                     and _fio_match_level(c["firm_fio"], rec_fio) >= 1
                 ]
 
-                # 2. Если с проверкой даты пусто, пробуем без жёсткой отсечки по дате
-                # (на случай, когда р/н выписали заранее или в шапке Посылки опечатка в дате)
                 if matched_by_date:
                     matched_cands = matched_by_date
                 else:
@@ -724,7 +776,6 @@ def apply_filial_shipment_to_posylka(
                             "rn_text": f"{rec['rn_text']}{note}"
                         })
             else:
-                # Фоллбэк без графы счёта: ищем по полному ФИО или Фамилия + Имя (строго по строкам ЧЛ)
                 matched_cands = [
                     c for c in filial_candidates
                     if not c["used"] and c["firm_is_private"] and date_ok_fio(c) and _fio_match_level(c["firm_fio"], rec_fio) == 3
